@@ -65,6 +65,11 @@ namespace QuestNav.Core
         [SerializeField]
         private TMP_Text versionText;
 
+        [SerializeField]
+        private TMP_Text headsetStatusText;
+
+        private readonly HeadsetStatus headsetStatus = new();
+
         /// <summary>
         /// IP address text
         /// </summary>
@@ -259,6 +264,8 @@ namespace QuestNav.Core
                 }
                 catch (Exception ex)
                 {
+                    if (headsetStatusText != null)
+                        headsetStatusText.text = "QuestNav mode\nTracking failed to start";
                     QueuedLogger.LogException(
                         "Startup failed; pose data is not being published",
                         ex
@@ -497,6 +504,16 @@ namespace QuestNav.Core
                 // Monitor device health: tracking status, battery level, tracking loss events
                 // This data helps diagnose issues but doesn't need high-frequency updates
                 UpdateDeviceData();
+                if (headsetStatusText != null)
+                {
+                    headsetStatusText.text = headsetStatus.Refresh(
+                        Time.realtimeSinceStartupAsDouble,
+                        currentlyTracking,
+                        trackingLostEvents,
+                        batteryPercent,
+                        SystemInfo.batteryStatus == BatteryStatus.Charging
+                    );
+                }
                 networkTableConnection.PublishDeviceData(trackingLostEvents, batteryPercent);
 
                 // Update web server with current pose data (it handles everything else internally)
@@ -697,7 +714,10 @@ namespace QuestNav.Core
                 cameraRig.centerEyeAnchor.rotation
             );
             if (currentlyTracking)
+            {
                 vioAprilTagPoseEstimator.AddVioObservation(pose, timeStamp);
+                headsetStatus.RecordTrackedFrame(frameCount);
+            }
         }
 
         /// <summary>
