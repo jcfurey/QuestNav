@@ -15,7 +15,9 @@
 
 ---
 
-QuestNav streams Meta Quest headset pose data to an FRC robot over NetworkTables 4 (NT4). The Quest's Visual-Inertial Odometry (VIO) system provides stable, high-frequency position tracking that works in any environment.
+The `cam_wip` Android build publishes headset visual-inertial odometry directly to ROS 2 over USB networking or wired Ethernet. It includes pose and twist covariance. [ROS 2 setup and configuration](native/ros2/README.md)
+
+The upstream FRC application streams Meta Quest headset pose data to an FRC robot over NetworkTables 4 (NT4). The Quest's Visual-Inertial Odometry (VIO) system provides stable, high-frequency position tracking that works in any environment.
 
 ## Getting Started
 

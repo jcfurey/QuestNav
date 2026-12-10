@@ -134,18 +134,13 @@ namespace QuestNav.UI
             Button teamUpdateButton,
             Toggle autoStartToggle
         )
+            : this(posXText, posYText, posZText, xRotText, yRotText, zRotText)
         {
             this.configManager = configManager;
             this.networkTableConnection = networkTableConnection;
             this.teamInput = teamInput;
             this.ipAddressText = ipAddressText;
             this.conStateText = conStateText;
-            this.posXText = posXText;
-            this.posYText = posYText;
-            this.posZText = posZText;
-            this.xRotText = xRotText;
-            this.yRotText = yRotText;
-            this.zRotText = zRotText;
             this.teamUpdateButton = teamUpdateButton;
             this.autoStartToggle = autoStartToggle;
 
@@ -161,6 +156,24 @@ namespace QuestNav.UI
             networkTableConnection.OnConnect += OnConnect;
             networkTableConnection.OnDisconnect += OnDisconnect;
             networkTableConnection.OnIpAddressChanged += OnIpAddressChanged;
+        }
+
+        // The ROS display needs only the pose fields.
+        public UIManager(
+            TMP_Text posXText,
+            TMP_Text posYText,
+            TMP_Text posZText,
+            TMP_Text xRotText,
+            TMP_Text yRotText,
+            TMP_Text zRotText
+        )
+        {
+            this.posXText = posXText;
+            this.posYText = posYText;
+            this.posZText = posZText;
+            this.xRotText = xRotText;
+            this.yRotText = yRotText;
+            this.zRotText = zRotText;
         }
 
         #region Event Subscribers

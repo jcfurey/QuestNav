@@ -70,6 +70,15 @@ namespace QuestNav.Core
 
         private readonly HeadsetStatus headsetStatus = new();
 
+        // The fork boots directly into ROS 2 on the headset. The upstream NT4
+        // application remains available as a separate scene build choice.
+        [SerializeField]
+        private bool useRos2OnHeadset = true;
+        private RosOdometry rosOdometry;
+        private bool rosMode;
+        private double nextRosDisplay;
+        private OVRDisplay rosDisplay;
+
         /// <summary>
         /// IP address text
         /// </summary>
@@ -252,6 +261,30 @@ namespace QuestNav.Core
             try
             {
                 QueuedLogger.Initialize();
+#if UNITY_ANDROID && !UNITY_EDITOR
+                if (useRos2OnHeadset)
+                {
+                    rosMode = true;
+                    versionText.text = Application.version;
+                    tagalongUiTransform.Find("SettingsPanel")?.gameObject.SetActive(false);
+                    RunNonCritical("ROS display frequency", () =>
+                        OVRPlugin.systemDisplayFrequency = QuestNavConstants
+                            .Display
+                            .DISPLAY_FREQUENCY
+                    );
+                    uiManager = new UIManager(
+                        posXText,
+                        posYText,
+                        posZText,
+                        xRotText,
+                        yRotText,
+                        zRotText
+                    );
+                    tagAlongUI = new TagAlongUI(vrCamera, tagalongUiTransform);
+                    rosOdometry = new RosOdometry(RosOdometry.Settings.Load());
+                    return;
+                }
+#endif
                 FileManager.Initialize();
                 // Disable stack traces for Log-level logging
                 Application.SetStackTraceLogType(LogType.Log, StackTraceLogType.None);
@@ -282,6 +315,8 @@ namespace QuestNav.Core
             }
             catch (Exception ex)
             {
+                if (rosMode && headsetStatusText != null)
+                    headsetStatusText.text = "QuestNav mode\nROS 2 failed to start: " + ex.Message;
                 QueuedLogger.LogException("Unexpected startup failure", ex);
             }
             finally
@@ -534,12 +569,69 @@ namespace QuestNav.Core
             }
         }
 
+        // Read the rig once per rendered frame, after its tracking update.
+        private void LateUpdate()
+        {
+            if (rosOdometry == null)
+                return;
+            if (rosDisplay == null && OVRManager.display != null)
+            {
+                rosDisplay = OVRManager.display;
+                rosDisplay.RecenteredPose += rosOdometry.ResetSegment;
+            }
+            double now = Time.realtimeSinceStartupAsDouble;
+            bool tracking = OVRManager.tracker != null && OVRManager.tracker.isPositionTracked;
+            if (hadTracking && !tracking)
+                trackingLostEvents++;
+            hadTracking = tracking;
+            Transform eye = cameraRig.centerEyeAnchor;
+            if (tracking)
+                headsetStatus.RecordTrackedFrame(Time.frameCount);
+            try
+            {
+                rosOdometry.Update(now, tracking, eye.position, eye.rotation);
+            }
+            catch (Exception ex)
+            {
+                headsetStatusText.text = "QuestNav mode\nROS 2 failed: " + ex.Message;
+                Debug.LogException(ex);
+                if (rosDisplay != null)
+                    rosDisplay.RecenteredPose -= rosOdometry.ResetSegment;
+                rosOdometry.Dispose();
+                rosOdometry = null;
+                return;
+            }
+            tagAlongUI.Periodic();
+            if (now < nextRosDisplay)
+                return;
+            nextRosDisplay = now + 1.0 / QuestNavConstants.Timing.SLOW_UPDATE_HZ;
+            UpdateDeviceData();
+            headsetStatusText.text = headsetStatus.Refresh(
+                now,
+                tracking,
+                trackingLostEvents,
+                batteryPercent,
+                SystemInfo.batteryStatus == BatteryStatus.Charging
+            );
+            conStateText.text = rosOdometry.Status;
+            ipAddressText.text = rosOdometry.Address ?? "—";
+            if (tracking)
+                uiManager.UpdatePositionText(Conversions.UnityToFrc3d(eye.position, eye.rotation));
+        }
+
         /// <summary>
         /// Cleans up resources on application shutdown.
         /// Stops the web server and releases resources.
         /// </summary>
         private void OnDestroy()
         {
+            if (rosMode)
+            {
+                if (rosDisplay != null && rosOdometry != null)
+                    rosDisplay.RecenteredPose -= rosOdometry.ResetSegment;
+                rosOdometry?.Dispose();
+                return;
+            }
             if (OVRManager.display != null)
                 OVRManager.display.RecenteredPose -= OnVioRecenter;
             configManager?.CloseAsync();
@@ -607,6 +699,12 @@ namespace QuestNav.Core
         /// </summary>
         private void OnApplicationPause(bool isPaused)
         {
+            if (rosMode)
+            {
+                if (isPaused)
+                    rosOdometry?.Dispose();
+                return;
+            }
             if (!initialized)
                 return;
 
