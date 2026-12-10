@@ -1,0 +1,183 @@
+// Fast DDS wire endpoints for the shared headset odometry model.
+#include "fast_backend.h"
+#include <cstring>
+#include <fastcdr/Cdr.h>
+#include <fastcdr/FastBuffer.h>
+#include <fastdds/dds/domain/DomainParticipant.hpp>
+#include <fastdds/dds/domain/DomainParticipantFactory.hpp>
+#include <fastdds/dds/publisher/DataWriter.hpp>
+#include <fastdds/dds/publisher/Publisher.hpp>
+#include <fastdds/dds/subscriber/DataReader.hpp>
+#include <fastdds/dds/subscriber/Subscriber.hpp>
+#include <fastdds/dds/topic/TypeSupport.hpp>
+#include <fastdds/rtps/transport/UDPv4TransportDescriptor.hpp>
+#include <fastdds/utils/IPLocator.hpp>
+#include <string>
+
+namespace
+{
+using namespace eprosima::fastdds::dds;
+namespace rtps = eprosima::fastdds::rtps;
+using eprosima::fastcdr::Cdr;
+using eprosima::fastcdr::FastBuffer;
+using Odom = nav_msgs_msg_dds__Odometry_;
+
+class WireType : public TopicDataType
+{
+  public:
+    explicit WireType(bool control) : control_(control)
+    {
+        set_name(control ? "std_msgs::msg::dds_::String_" : "nav_msgs::msg::dds_::Odometry_");
+        max_serialized_type_size = control ? 4096 : 1280;
+    }
+    bool serialize(const void *const data, rtps::SerializedPayload_t &payload,
+                   DataRepresentationId_t representation) override
+    {
+        if (control_ || representation != XCDR_DATA_REPRESENTATION)
+            return false;
+        try {
+            FastBuffer buffer(reinterpret_cast<char *>(payload.data), payload.max_size);
+            Cdr cdr(buffer, Cdr::LITTLE_ENDIANNESS, eprosima::fastcdr::CdrVersion::XCDRv1);
+            cdr.serialize_encapsulation();
+            const auto &m = *static_cast<const Odom *>(data);
+            cdr << m.header.stamp.sec << m.header.stamp.nanosec << m.header.frame_id
+                << m.child_frame_id;
+            const auto &p = m.pose.pose.position;
+            const auto &q = m.pose.pose.orientation;
+            cdr << p.x << p.y << p.z << q.x << q.y << q.z << q.w;
+            cdr.serialize_array(m.pose.covariance, 36);
+            const auto &v = m.twist.twist.linear;
+            const auto &w = m.twist.twist.angular;
+            cdr << v.x << v.y << v.z << w.x << w.y << w.z;
+            cdr.serialize_array(m.twist.covariance, 36);
+            payload.encapsulation = CDR_LE;
+            payload.length = static_cast<uint32_t>(cdr.get_serialized_data_length());
+            return true;
+        } catch (const std::exception &) {
+            return false;
+        }
+    }
+    uint32_t calculate_serialized_size(const void *const data, DataRepresentationId_t) override
+    {
+        if (control_)
+            return 8 + static_cast<uint32_t>(static_cast<const std::string *>(data)->size()) + 1;
+        const auto &m = *static_cast<const Odom *>(data);
+        size_t end_parent = 12 + std::strlen(m.header.frame_id) + 1;
+        size_t end_child = ((end_parent + 3) & ~size_t(3)) + 4 + std::strlen(m.child_frame_id) + 1;
+        return static_cast<uint32_t>(4 + ((end_child + 7) & ~size_t(7)) + 85 * 8);
+    }
+    bool deserialize(rtps::SerializedPayload_t &payload, void *data) override
+    {
+        if (!control_ || payload.length > 4096)
+            return false;
+        try {
+            FastBuffer buffer(reinterpret_cast<char *>(payload.data), payload.length);
+            Cdr cdr(buffer);
+            cdr.read_encapsulation();
+            cdr >> *static_cast<std::string *>(data);
+            return true;
+        } catch (const std::exception &) {
+            return false;
+        }
+    }
+    void *create_data() override
+    {
+        return control_ ? static_cast<void *>(new std::string()) : static_cast<void *>(new Odom{});
+    }
+    void delete_data(void *data) override
+    {
+        if (control_)
+            delete static_cast<std::string *>(data);
+        else
+            delete static_cast<Odom *>(data);
+    }
+    bool compute_key(rtps::SerializedPayload_t &, rtps::InstanceHandle_t &, bool) override
+    {
+        return false;
+    }
+    bool compute_key(const void *const, rtps::InstanceHandle_t &, bool) override { return false; }
+
+  private:
+    bool control_;
+};
+
+DomainParticipant *participant;
+DataWriter *writer;
+DataReader *reader;
+} // namespace
+
+int fast_open(int domain, const char *address, const char *topic, const char *control,
+              const char *peer, int reliable)
+{
+    DomainParticipantQos pq;
+    pq.name("QuestNav");
+    auto udp = std::make_shared<rtps::UDPv4TransportDescriptor>();
+    udp->interfaceWhiteList.emplace_back(address);
+    if (*peer) {
+        rtps::Locator_t locator;
+        locator.kind = LOCATOR_KIND_UDPv4;
+        eprosima::fastdds::rtps::IPLocator::setIPv4(locator, peer);
+        pq.wire_protocol().builtin.initialPeersList.push_back(locator);
+    }
+    pq.transport().use_builtin_transports = false;
+    pq.transport().user_transports.push_back(udp);
+    participant = DomainParticipantFactory::get_instance()->create_participant(domain, pq);
+    if (!participant)
+        return -1;
+    TypeSupport odom(new WireType(false)), config(new WireType(true));
+    odom.register_type(participant);
+    config.register_type(participant);
+    auto *t = participant->create_topic(topic, odom.get_type_name(), TOPIC_QOS_DEFAULT);
+    auto *c = participant->create_topic(control, config.get_type_name(), TOPIC_QOS_DEFAULT);
+    auto *pub = participant->create_publisher(PUBLISHER_QOS_DEFAULT);
+    auto *sub = participant->create_subscriber(SUBSCRIBER_QOS_DEFAULT);
+    DataWriterQos wq;
+    wq.reliability().kind = reliable ? RELIABLE_RELIABILITY_QOS : BEST_EFFORT_RELIABILITY_QOS;
+    wq.reliability().max_blocking_time = {0, 1000000};
+    wq.history().depth = 1;
+    wq.representation().m_value = {XCDR_DATA_REPRESENTATION};
+    constexpr char odom_hash[] = QN_ODOM_HASH;
+    wq.user_data().assign(odom_hash, odom_hash + sizeof(odom_hash) - 1);
+    DataReaderQos rq;
+    rq.reliability().kind = RELIABLE_RELIABILITY_QOS;
+    rq.durability().kind = TRANSIENT_LOCAL_DURABILITY_QOS;
+    rq.history().depth = 1;
+    constexpr char string_hash[] = QN_STRING_HASH;
+    rq.user_data().assign(string_hash, string_hash + sizeof(string_hash) - 1);
+    writer = pub && t ? pub->create_datawriter(t, wq) : nullptr;
+    reader = sub && c ? sub->create_datareader(c, rq) : nullptr;
+    if (reader && writer)
+        return 0;
+    fast_close();
+    return -1;
+}
+
+void fast_close()
+{
+    if (participant) {
+        participant->delete_contained_entities();
+        DomainParticipantFactory::get_instance()->delete_participant(participant);
+    }
+    participant = nullptr;
+    writer = nullptr;
+    reader = nullptr;
+}
+
+int fast_readers()
+{
+    PublicationMatchedStatus s;
+    return writer && writer->get_publication_matched_status(s) == RETCODE_OK ? s.current_count : 0;
+}
+
+int fast_write(const Odom *message) { return writer->write(message) == RETCODE_OK ? 0 : -1; }
+
+int fast_take_control(char *output, int capacity)
+{
+    std::string value;
+    SampleInfo info;
+    if (reader->take_next_sample(&value, &info) != RETCODE_OK || !info.valid_data ||
+        value.size() >= static_cast<size_t>(capacity))
+        return 0;
+    std::memcpy(output, value.c_str(), value.size() + 1);
+    return 1;
+}

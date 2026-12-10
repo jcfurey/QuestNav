@@ -19,6 +19,9 @@ namespace QuestNav.Network
             public string topic = "/quest/odom";
             public string childFrame = "quest_link";
             public string interfaceAddress = "";
+            public string discoveryPeer = "";
+            public string ddsVendor = "cyclone";
+            public bool adaptiveCovariance = true;
             public bool reliable = true;
             public double[] poseVariance = { 1, 1, 1, 1, 1, 1 };
             public double[] twistVariance = { 1, 1, 1, 1, 1, 1 };
@@ -36,6 +39,14 @@ namespace QuestNav.Network
                     || settings.topic.Length > 250
                     || !Regex.IsMatch(settings.topic, @"^(/[A-Za-z_][A-Za-z_0-9]*)+$")
                     || string.IsNullOrWhiteSpace(settings.childFrame)
+                    || (
+                        !string.IsNullOrEmpty(settings.discoveryPeer)
+                        && (
+                            !IPAddress.TryParse(settings.discoveryPeer, out var peer)
+                            || peer.AddressFamily != AddressFamily.InterNetwork
+                        )
+                    )
+                    || (settings.ddsVendor != "cyclone" && settings.ddsVendor != "fastdds")
                     || (
                         !string.IsNullOrEmpty(settings.interfaceAddress)
                         && (
@@ -88,18 +99,22 @@ namespace QuestNav.Network
             int domain,
             string address,
             string topic,
+            string peer,
             int reliable,
+            int fast,
+            int adaptive,
             double[] poseVariance,
             double[] twistVariance
         );
 
         [DllImport(Library)]
-        private static extern int qn_write(
-            string parent,
-            string child,
-            ref Sample sample,
-            int newSegment
-        );
+        private static extern int qn_write(ref Sample sample);
+
+        [DllImport(Library)]
+        private static extern int qn_segment(string parent, string child);
+
+        [DllImport(Library)]
+        private static extern int qn_poll_control();
 
         [DllImport(Library)]
         private static extern int qn_readers();
@@ -110,6 +125,7 @@ namespace QuestNav.Network
         private readonly Settings settings;
         private readonly StringBuilder addressBuffer = new StringBuilder(16);
         private string parentFrame;
+        private double nextControlCheck;
         private double lastSample;
         private double nextNetworkCheck;
         public string Address { get; private set; }
@@ -142,7 +158,10 @@ namespace QuestNav.Network
                         settings.domainId,
                         address,
                         settings.topic,
+                        settings.discoveryPeer ?? "",
                         settings.reliable ? 1 : 0,
+                        settings.ddsVendor == "fastdds" ? 1 : 0,
+                        settings.adaptiveCovariance ? 1 : 0,
                         settings.poseVariance,
                         settings.twistVariance
                     );
@@ -154,16 +173,28 @@ namespace QuestNav.Network
                     Address = address;
                 }
             }
-            Status = Address == null ? "Waiting for wired link" : $"DDS readers: {qn_readers()}";
+            Status =
+                Address == null
+                    ? "Waiting for wired link"
+                    : $"{settings.ddsVendor} readers: {qn_readers()}";
         }
 
-        public void Update(double now, bool tracking, Vector3 position, Quaternion rotation)
+        public void Maintain(double now)
         {
             if (now >= nextNetworkCheck)
             {
                 nextNetworkCheck = now + 1;
                 CheckNetwork();
             }
+            if (Address == null || now < nextControlCheck)
+                return;
+            nextControlCheck = now + 0.1;
+            if (qn_poll_control() < 0)
+                Debug.LogWarning("Ignored invalid ROS covariance configuration");
+        }
+
+        public void Update(double now, bool tracking, Vector3 position, Quaternion rotation)
+        {
             if (!tracking || Address == null)
             {
                 ResetSegment();
@@ -171,7 +202,11 @@ namespace QuestNav.Network
             }
             bool newSegment = parentFrame == null || now - lastSample > 1;
             if (newSegment)
+            {
                 parentFrame = "quest_local_" + Guid.NewGuid().ToString("N");
+                if (qn_segment(parentFrame, settings.childFrame) < 0)
+                    throw new ArgumentException("Invalid ROS frame");
+            }
             // Unity right/up/forward to ROS forward/left/up, including handedness.
             var sample = new Sample
             {
@@ -184,7 +219,7 @@ namespace QuestNav.Network
                 qz = -rotation.y,
                 qw = rotation.w,
             };
-            int result = qn_write(parentFrame, settings.childFrame, ref sample, newSegment ? 1 : 0);
+            int result = qn_write(ref sample);
             if (result < 0)
             {
                 Status = $"DDS write failed ({result})";

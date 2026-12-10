@@ -12,7 +12,7 @@ if [[ $(git -C "$CYCLONEDDS_SOURCE" rev-parse HEAD) != e54e991f75a3e67f8e628da31
     exit 1
 fi
 args=(-G Ninja "-DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake"
-    -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-32 -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON
+    -DANDROID_STL=c++_static -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-32 -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON
     -DCMAKE_BUILD_TYPE=Release)
 cmake -S "$CYCLONEDDS_SOURCE" -B "$build/cyclone" "${args[@]}" \
     -DCMAKE_INSTALL_PREFIX="$build/install" -DBUILD_SHARED_LIBS=OFF \
@@ -20,7 +20,7 @@ cmake -S "$CYCLONEDDS_SOURCE" -B "$build/cyclone" "${args[@]}" \
     -DBUILD_TESTING=OFF -DENABLE_SSL=NO -DENABLE_SECURITY=NO -DENABLE_ICEORYX=OFF -DENABLE_ICEORYX2=OFF
 cmake --build "$build/cyclone" --parallel 8
 cmake --install "$build/cyclone"
-cmake -S "$src" -B "$build/plugin" "${args[@]}" -DCycloneDDS_DIR="$build/install/lib/cmake/CycloneDDS"
+cmake -S "$src" -B "$build/plugin" "${args[@]}" "-DCMAKE_FIND_ROOT_PATH=${FASTDDS_PREFIX:?Set FASTDDS_PREFIX to the Android Fast DDS installation}" -DCycloneDDS_DIR="$build/install/lib/cmake/CycloneDDS"
 cmake --build "$build/plugin"
 plugin="$src/../../unity/Assets/Plugins/questnav_ros2/libquestnav_ros2.so"
 "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" \

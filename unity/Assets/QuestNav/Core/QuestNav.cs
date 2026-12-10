@@ -75,6 +75,7 @@ namespace QuestNav.Core
         [SerializeField]
         private bool useRos2OnHeadset = true;
         private RosOdometry rosOdometry;
+        private int lastRosFrame = -1;
         private bool rosMode;
         private double nextRosDisplay;
         private OVRDisplay rosDisplay;
@@ -282,6 +283,7 @@ namespace QuestNav.Core
                     );
                     tagAlongUI = new TagAlongUI(vrCamera, tagalongUiTransform);
                     rosOdometry = new RosOdometry(RosOdometry.Settings.Load());
+                    cameraRig.UpdatedAnchors += OnRosAnchors;
                     return;
                 }
 #endif
@@ -569,7 +571,23 @@ namespace QuestNav.Core
             }
         }
 
-        // Read the rig once per rendered frame, after its tracking update.
+        // The rig can also update controller anchors before rendering. Send one eye pose per frame.
+        private void OnRosAnchors(OVRCameraRig rig)
+        {
+            if (rosOdometry == null || lastRosFrame == Time.frameCount)
+                return;
+            lastRosFrame = Time.frameCount;
+            double now = Time.realtimeSinceStartupAsDouble;
+            bool tracking = OVRManager.tracker != null && OVRManager.tracker.isPositionTracked;
+            if (hadTracking && !tracking)
+                trackingLostEvents++;
+            hadTracking = tracking;
+            Transform eye = cameraRig.centerEyeAnchor;
+            if (tracking)
+                headsetStatus.RecordTrackedFrame(Time.frameCount);
+            rosOdometry.Update(now, tracking, eye.position, eye.rotation);
+        }
+
         private void LateUpdate()
         {
             if (rosOdometry == null)
@@ -580,16 +598,9 @@ namespace QuestNav.Core
                 rosDisplay.RecenteredPose += rosOdometry.ResetSegment;
             }
             double now = Time.realtimeSinceStartupAsDouble;
-            bool tracking = OVRManager.tracker != null && OVRManager.tracker.isPositionTracked;
-            if (hadTracking && !tracking)
-                trackingLostEvents++;
-            hadTracking = tracking;
-            Transform eye = cameraRig.centerEyeAnchor;
-            if (tracking)
-                headsetStatus.RecordTrackedFrame(Time.frameCount);
             try
             {
-                rosOdometry.Update(now, tracking, eye.position, eye.rotation);
+                rosOdometry.Maintain(now);
             }
             catch (Exception ex)
             {
@@ -597,6 +608,7 @@ namespace QuestNav.Core
                 Debug.LogException(ex);
                 if (rosDisplay != null)
                     rosDisplay.RecenteredPose -= rosOdometry.ResetSegment;
+                cameraRig.UpdatedAnchors -= OnRosAnchors;
                 rosOdometry.Dispose();
                 rosOdometry = null;
                 return;
@@ -608,14 +620,15 @@ namespace QuestNav.Core
             UpdateDeviceData();
             headsetStatusText.text = headsetStatus.Refresh(
                 now,
-                tracking,
+                hadTracking,
                 trackingLostEvents,
                 batteryPercent,
                 SystemInfo.batteryStatus == BatteryStatus.Charging
             );
             conStateText.text = rosOdometry.Status;
             ipAddressText.text = rosOdometry.Address ?? "—";
-            if (tracking)
+            Transform eye = cameraRig.centerEyeAnchor;
+            if (hadTracking)
                 uiManager.UpdatePositionText(Conversions.UnityToFrc3d(eye.position, eye.rotation));
         }
 
@@ -627,6 +640,8 @@ namespace QuestNav.Core
         {
             if (rosMode)
             {
+                if (cameraRig != null)
+                    cameraRig.UpdatedAnchors -= OnRosAnchors;
                 if (rosDisplay != null && rosOdometry != null)
                     rosDisplay.RecenteredPose -= rosOdometry.ResetSegment;
                 rosOdometry?.Dispose();

@@ -1,5 +1,5 @@
 // QuestNav's Unity main thread owns one publisher and calls these functions serially.
-#include "Odometry.h"
+#include "fast_backend.h"
 #include <arpa/inet.h>
 #include <dds/dds.h>
 #include <ifaddrs.h>
@@ -7,21 +7,22 @@
 #include <net/if.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-typedef struct {
-    double x, y, z, w;
-} quat;
-typedef struct {
-    double seconds, x, y, z;
-    quat q;
-} pose_sample;
-static dds_entity_t domain, writer;
+#include "publisher.h"
+
+static dds_entity_t domain, writer, control_reader;
+static bool using_fast, opened, adaptive, have_velocity;
+static char *parent_frame, *child_frame;
+static double pose_floor[6], twist_floor[6], pose_extra[6], twist_extra[6];
+static double default_pose[6], default_twist[6];
+static int default_adaptive;
+static quat previous_velocity[2];
 static nav_msgs_msg_dds__Odometry_ msg;
 static pose_sample previous;
 static bool have_previous;
 static int64_t clock_offset;
-static double velocity_variance[6];
 
 static quat conjugate(quat q) { return (quat){-q.x, -q.y, -q.z, q.w}; }
 
@@ -56,25 +57,61 @@ int qn_wired_address(char *out, int capacity)
 
 void qn_close(void)
 {
+    if (using_fast)
+        fast_close();
     if (domain > 0)
         dds_delete(domain);
-    domain = writer = 0;
+    domain = writer = control_reader = 0;
+    free(parent_frame);
+    free(child_frame);
+    parent_frame = child_frame = NULL;
+    opened = using_fast = false;
     have_previous = false;
 }
 
-int qn_open(int domain_id, const char *address, const char *topic, int reliable,
-            const double *pose_variance, const double *twist_variance)
+int qn_set_model(int enabled, const double *pose, const double *twist)
+{
+    for (int i = 0; i < 6; i++)
+        if (!isfinite(pose[i]) || pose[i] < 0 || !isfinite(twist[i]) || twist[i] < 0)
+            return DDS_RETCODE_BAD_PARAMETER;
+    adaptive = enabled != 0;
+    memcpy(pose_floor, pose, sizeof(pose_floor));
+    memcpy(twist_floor, twist, sizeof(twist_floor));
+    have_velocity = false;
+    memset(pose_extra, 0, sizeof(pose_extra));
+    memset(twist_extra, 0, sizeof(twist_extra));
+    return 0;
+}
+
+void qn_restore_model(void) { qn_set_model(default_adaptive, default_pose, default_twist); }
+
+int qn_open(int domain_id, const char *address, const char *topic, const char *peer, int reliable,
+            int fast, int adaptive_mode, const double *pose_variance, const double *twist_variance)
 {
     struct in_addr ip;
-    char config[512], topic_name[256];
-    if (writer > 0 || domain_id < 0 || domain_id > 232 || inet_pton(AF_INET, address, &ip) != 1 ||
-        topic[0] != '/' ||
-        snprintf(topic_name, sizeof(topic_name), "rt%s", topic) >= (int)sizeof(topic_name))
+    char config[512], topic_name[256], control_name[256];
+    if (opened || domain_id < 0 || domain_id > 232 || inet_pton(AF_INET, address, &ip) != 1 ||
+        (peer[0] && inet_pton(AF_INET, peer, &ip) != 1) || topic[0] != '/' ||
+        snprintf(topic_name, sizeof(topic_name), "rt%s", topic) >= (int)sizeof(topic_name) ||
+        snprintf(control_name, sizeof(control_name), "%s%s", topic_name,
+                 strlen(topic) <= 235 ? "/covariance_config" : "/c") >= (int)sizeof(control_name) ||
+        qn_set_model(adaptive_mode, pose_variance, twist_variance) < 0)
         return DDS_RETCODE_BAD_PARAMETER;
+    default_adaptive = adaptive_mode;
+    memcpy(default_pose, pose_variance, sizeof(default_pose));
+    memcpy(default_twist, twist_variance, sizeof(default_twist));
+    memset(&msg, 0, sizeof(msg));
+    if (fast) {
+        int result = fast_open(domain_id, address, topic_name, control_name, peer, reliable);
+        if (!result)
+            opened = using_fast = true;
+        return result;
+    }
     snprintf(config, sizeof(config),
              "<CycloneDDS><Domain><General><Interfaces>"
-             "<NetworkInterface address='%s'/></Interfaces></General></Domain></CycloneDDS>",
-             address);
+             "<NetworkInterface address='%s'/></Interfaces></General>%s%s%s</Domain></CycloneDDS>",
+             address, *peer ? "<Discovery><Peers><Peer Address='" : "", peer,
+             *peer ? "'/></Peers></Discovery>" : "");
     domain = dds_create_domain(domain_id, config);
     if (domain < 0)
         return domain;
@@ -85,50 +122,116 @@ int qn_open(int domain_id, const char *address, const char *topic, int reliable,
     dds_qset_history(qos, DDS_HISTORY_KEEP_LAST, 1);
     dds_qset_reliability(qos, reliable ? DDS_RELIABILITY_RELIABLE : DDS_RELIABILITY_BEST_EFFORT,
                          DDS_MSECS(1));
-    const char hash[] =
-        "typehash=RIHS01_3cc97dc7fb7502f8714462c526d369e35b603cfc34d946e3f2eda2766dfec6e0;";
-    dds_qset_userdata(qos, hash, sizeof(hash) - 1);
+    dds_qset_userdata(qos, QN_ODOM_HASH, sizeof(QN_ODOM_HASH) - 1);
     writer = t < 0 ? t : dds_create_writer(p, t, qos, NULL);
+    dds_entity_t control =
+        writer < 0 ? writer
+                   : dds_create_topic(p, &std_msgs_msg_dds__String__desc, control_name, NULL, NULL);
+    dds_qset_userdata(qos, QN_STRING_HASH, sizeof(QN_STRING_HASH) - 1);
+    dds_qset_reliability(qos, DDS_RELIABILITY_RELIABLE, DDS_MSECS(100));
+    dds_qset_durability(qos, DDS_DURABILITY_TRANSIENT_LOCAL);
+    control_reader = control < 0 ? control : dds_create_reader(p, control, qos, NULL);
     dds_delete_qos(qos);
-    if (writer < 0) {
-        int error = writer;
+    if (control_reader < 0) {
+        int error = control_reader;
         qn_close();
         return error;
     }
-    memset(&msg, 0, sizeof(msg));
-    for (int i = 0; i < 6; i++) {
-        msg.pose.covariance[i * 7] = pose_variance[i];
-        velocity_variance[i] = twist_variance[i];
-    }
+    opened = true;
     return 0;
+}
+
+int qn_take_control(char *out, int capacity)
+{
+    if (!opened || capacity < 1)
+        return 0;
+    if (using_fast)
+        return fast_take_control(out, capacity);
+    void *sample = NULL;
+    dds_sample_info_t info;
+    if (dds_take(control_reader, &sample, &info, 1, 1) != 1)
+        return 0;
+    const char *value = info.valid_data ? ((std_msgs_msg_dds__String_ *)sample)->data : NULL;
+    int ok = value && strlen(value) < (size_t)capacity;
+    if (ok)
+        strcpy(out, value);
+    dds_return_loan(control_reader, &sample, 1);
+    return ok;
 }
 
 int qn_readers(void)
 {
+    if (using_fast)
+        return fast_readers();
     dds_publication_matched_status_t s;
     return writer > 0 && dds_get_publication_matched_status(writer, &s) == 0 ? (int)s.current_count
                                                                              : 0;
 }
 
-int qn_write(const char *parent, const char *child, const pose_sample *s, int new_segment)
+int qn_segment(const char *parent, const char *child)
 {
-    if (writer <= 0)
+    if (!opened || !*parent || !*child)
+        return DDS_RETCODE_BAD_PARAMETER;
+    char *next_parent = strdup(parent), *next_child = strdup(child);
+    if (!next_parent || !next_child) {
+        free(next_parent);
+        free(next_child);
+        return DDS_RETCODE_OUT_OF_RESOURCES;
+    }
+    free(parent_frame);
+    free(child_frame);
+    msg.header.frame_id = parent_frame = next_parent;
+    msg.child_frame_id = child_frame = next_child;
+    have_previous = false;
+    return 0;
+}
+
+static quat rotate(quat rotation, quat vector)
+{
+    return multiply(multiply(rotation, vector), conjugate(rotation));
+}
+
+// Compare successive finite-difference velocities in the same world axes,
+// then express each residual in the frame used by the corresponding ROS field.
+static void model_velocity(quat rotation, quat linear, quat angular, double dt)
+{
+    quat current[] = {linear, angular};
+    double weight = -expm1(-dt / 0.25);
+    for (int j = 0; j < 2; j++) {
+        quat last = previous_velocity[j], now = current[j];
+        if (have_velocity) {
+            quat world = {now.x - last.x, now.y - last.y, now.z - last.z, 0};
+            quat body = rotate(conjugate(rotation), world);
+            double pose[] = {world.x * dt, world.y * dt, world.z * dt};
+            double twist[] = {body.x, body.y, body.z};
+            for (int k = 0; k < 3; k++) {
+                int i = 3 * j + k;
+                pose_extra[i] += weight * (pose[k] * pose[k] - pose_extra[i]);
+                twist_extra[i] += weight * (twist[k] * twist[k] - twist_extra[i]);
+            }
+        }
+        previous_velocity[j] = now;
+    }
+    have_velocity = true;
+}
+
+int qn_write(const pose_sample *s)
+{
+    if (!opened || !msg.header.frame_id)
         return DDS_RETCODE_PRECONDITION_NOT_MET;
     const double dt = s->seconds - previous.seconds;
-    if (!new_segment && have_previous && dt <= 0)
+    if (have_previous && dt <= 0)
         return DDS_RETCODE_BAD_PARAMETER;
     const int64_t sample_ns = llround(s->seconds * 1e9);
-    if (!have_previous || new_segment)
+    if (!have_previous)
         clock_offset = dds_time() - sample_ns;
     const int64_t stamp = clock_offset + sample_ns;
     msg.header.stamp.sec = (int32_t)(stamp / DDS_NSECS_IN_SEC);
     msg.header.stamp.nanosec = (uint32_t)(stamp % DDS_NSECS_IN_SEC);
-    msg.header.frame_id = (char *)parent;
-    msg.child_frame_id = (char *)child;
     msg.pose.pose.position = (geometry_msgs_msg_dds__Point_){s->x, s->y, s->z};
     msg.pose.pose.orientation =
         (geometry_msgs_msg_dds__Quaternion_){s->q.x, s->q.y, s->q.z, s->q.w};
-    const bool velocity_valid = have_previous && !new_segment && dt > 0 && dt < 0.25;
+    const bool velocity_valid = have_previous && dt > 0 && dt < 0.25;
     memset(&msg.twist.twist, 0, sizeof(msg.twist.twist));
     if (velocity_valid) {
         quat delta = {s->x - previous.x, s->y - previous.y, s->z - previous.z, 0};
@@ -140,13 +243,22 @@ int qn_write(const char *parent, const char *child, const pose_sample *s, int ne
         double scale = n > 0 ? copysign(2 * atan2(n, fabs(r.w)) / (n * dt), r.w) : 0;
         msg.twist.twist.angular =
             (geometry_msgs_msg_dds__Vector3_){r.x * scale, r.y * scale, r.z * scale};
+        if (adaptive) {
+            quat linear = {delta.x / dt, delta.y / dt, delta.z / dt, 0};
+            quat angular = {r.x * scale, r.y * scale, r.z * scale, 0};
+            model_velocity(s->q, linear, rotate(s->q, angular), dt);
+        }
+    } else {
+        have_velocity = false;
+        memset(pose_extra, 0, sizeof(pose_extra));
+        memset(twist_extra, 0, sizeof(twist_extra));
     }
-    for (int i = 0; i < 6; i++)
-        msg.twist.covariance[i * 7] = velocity_valid ? velocity_variance[i] : 1e6;
-    int result = dds_write(writer, &msg);
-    if (result >= 0) {
-        previous = *s;
-        have_previous = true;
+    for (int i = 0; i < 6; i++) {
+        msg.pose.covariance[i * 7] = pose_floor[i] + pose_extra[i];
+        msg.twist.covariance[i * 7] = velocity_valid ? twist_floor[i] + twist_extra[i] : 1e6;
     }
-    return result;
+    // Even if DDS drops a sample, the next residual uses the last observed pose.
+    previous = *s;
+    have_previous = true;
+    return using_fast ? fast_write(&msg) : dds_write(writer, &msg);
 }

@@ -1,84 +1,87 @@
-"""Exercise the host build of the Unity plugin with an actual ROS 2 subscriber."""
+"""Exercise the native Quest wire endpoints with a real rclpy subscriber and control writer."""
+
 import argparse
-import ctypes
+import json
 import math
 import os
 import statistics
 import subprocess
-import sys
 import time
 
-
-def publish(library, domain, address, topic):
-    plugin = ctypes.CDLL(library)
-    diagonal = ctypes.c_double * 6
-    sample = ctypes.c_double * 8
-    plugin.qn_open.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int,
-                               diagonal, diagonal]
-    plugin.qn_write.argtypes = [ctypes.c_char_p, ctypes.c_char_p, sample, ctypes.c_int]
-    assert plugin.qn_open(domain, address.encode(), topic.encode(), 1,
-                          diagonal(.01, .02, .03, .04, .05, .06), diagonal(.1, .2, .3, .4, .5, .6)) == 0
-    try:
-        deadline = time.monotonic() + 8
-        while not plugin.qn_readers() and time.monotonic() < deadline:
-            time.sleep(.02)
-        assert plugin.qn_readers(), 'DDS subscriber did not match'
-        start = time.monotonic()
-        for i in range(501):
-            t = i / 100
-            angle = math.pi / 2 + t
-            pose = sample(t, t, 0, 0, 0, 0, math.sin(angle / 2), math.cos(angle / 2))
-            parent = b'quest_local_test' if i < 450 else b'quest_local_reset'
-            assert plugin.qn_write(parent, b'quest_link', pose, i in (0, 450)) == 0
-            time.sleep(max(0, start + (i + 1) / 100 - time.monotonic()))
-        time.sleep(.15)
-    finally:
-        plugin.qn_close()
+import rclpy
+from nav_msgs.msg import Odometry
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from std_msgs.msg import String
 
 
-def subscribe(args):
-    import rclpy
-    from nav_msgs.msg import Odometry
-
+def run(args):
     rclpy.init()
     node = rclpy.create_node('questnav_wire_test')
     seen = []
+    qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                     durability=DurabilityPolicy.TRANSIENT_LOCAL)
+    control = node.create_publisher(String, args.topic + '/covariance_config', qos)
+    ready = False
+    switched = False
 
-    def receive(message):
-        seen.append((time.monotonic(), time.time_ns(), message))
+    def receive(msg):
+        nonlocal switched
+        seen.append((time.monotonic(), msg))
+        if msg.pose.pose.position.x > 2.25 and not switched:
+            control.publish(String(data=json.dumps(dict(
+                mode='fixed', poseVariance=[.01, .02, .25, .04, .05, .06],
+                twistVariance=[.1, .2, .3, .4, .5, .6]))))
+            switched = True
 
     node.create_subscription(Odometry, args.topic, receive, 20)
-    proc = subprocess.Popen([sys.executable, __file__, *sys.argv[1:], '--publish'])
+    proc = None
     try:
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline and (proc.poll() is None or not seen):
+        if args.publisher:
+            proc = subprocess.Popen([args.publisher, os.environ['ROS_DOMAIN_ID'], args.address,
+                                     args.topic, args.vendor, args.peer])
+        deadline = time.monotonic() + 22
+        while time.monotonic() < deadline:
+            if not ready and node.count_publishers(args.topic):
+                control.publish(String(data='{"mode":"headset"}'))
+                ready = True
             rclpy.spin_once(node, timeout_sec=.05)
-        assert proc.wait(timeout=2) == 0
-        assert len(seen) > 450, f'only {len(seen)} messages'
-        ages = []
-        reset_seen = False
-        for _, received, msg in seen:
+            if seen and seen[-1][1].pose.pose.position.x >= 12.24:
+                break
+            if proc and proc.poll() not in (None, 0):
+                raise RuntimeError(f'publisher exited {proc.returncode}')
+        if proc:
+            assert proc.wait(timeout=3) == 0
+        assert len(seen) > 310, f'only received {len(seen)} samples'
+        moving = fixed = reset = False
+        for _, msg in seen:
             assert msg.child_frame_id == 'quest_link'
-            assert list(msg.pose.covariance[::7]) == [.01, .02, .03, .04, .05, .06]
-            assert msg.pose.covariance[1] == 0
-            t = msg.pose.pose.position.x
+            t = math.sqrt(msg.pose.pose.position.x)
+            angle = math.pi/2 + t
             q = msg.pose.pose.orientation
-            assert abs(q.z - math.sin((math.pi / 2 + t) / 2)) < 1e-8
-            if msg.twist.covariance[0] == 1e6:
-                reset_seen |= msg.header.frame_id == 'quest_local_reset'
-                assert msg.twist.twist.linear.x == 0
+            assert abs(abs(q.z * math.sin(angle/2) + q.w * math.cos(angle/2)) - 1) < 1e-8
+            pose, twist = msg.pose.covariance, msg.twist.covariance
+            assert all(math.isfinite(x) and x >= 0 for x in (*pose, *twist))
+            assert all(pose[i] == twist[i] == 0 for i in range(36) if i % 7)
+            if twist[0] == 1e6:
+                assert msg.twist.twist.linear.x == 0 and pose[0] == .01
+                reset |= msg.header.frame_id == 'quest_local_reset'
             else:
-                assert list(msg.twist.covariance[::7]) == [.1, .2, .3, .4, .5, .6]
-                assert abs(msg.twist.twist.linear.y + math.sin(math.pi / 2 + t)) < 1e-8
+                assert abs(msg.twist.twist.linear.y + (2*t-.01) * math.sin(angle)) < 1e-8
                 assert abs(msg.twist.twist.angular.z - 1) < 1e-8
-            stamp = msg.header.stamp
-            ages.append((received - stamp.sec * 10**9 - stamp.nanosec) / 1e6)
-        assert reset_seen
-        rate = (len(seen) - 1) / (seen[-1][0] - seen[0][0])
-        print(f'{len(seen)} samples, {rate:.2f} Hz, same-host synthetic stamp to callback '
-              f'{statistics.median(ages):.2f} ms median, {statistics.quantiles(ages, n=100)[94]:.2f} ms p95')
+                if .4 < t < 1.4:
+                    assert pose[0] > .01 and pose[7] == .02 and twist[7] > .2
+                    moving = True
+                if pose[14] == .25:
+                    assert list(pose[::7]) == [.01, .02, .25, .04, .05, .06]
+                    assert list(twist[::7]) == [.1, .2, .3, .4, .5, .6]
+                    fixed = True
+        assert moving and fixed and reset, (moving, fixed, reset)
+        gaps = [(b[0]-a[0])*1000 for a, b in zip(seen, seen[1:])]
+        print(f'{len(seen)} samples, {1000/statistics.mean(gaps):.2f} Hz, '
+              f'p95 gap {statistics.quantiles(gaps, n=100)[94]:.2f} ms, '
+              'adaptive, live fixed override and segment reset passed', flush=True)
     finally:
-        if proc.poll() is None:
+        if proc and proc.poll() is None:
             proc.terminate()
             proc.wait()
         node.destroy_node()
@@ -87,12 +90,9 @@ def subscribe(args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('library')
+    parser.add_argument('publisher', nargs='?', help='interop_publisher, omit for an external device')
     parser.add_argument('--address', default='127.0.0.1')
+    parser.add_argument('--peer', default='')
     parser.add_argument('--topic', default='/questnav_test/odom')
-    parser.add_argument('--publish', action='store_true', help=argparse.SUPPRESS)
-    args = parser.parse_args()
-    if args.publish:
-        publish(args.library, int(os.environ['ROS_DOMAIN_ID']), args.address, args.topic)
-    else:
-        subscribe(args)
+    parser.add_argument('--vendor', choices=['cyclone', 'fastdds'], default='cyclone')
+    run(parser.parse_args())

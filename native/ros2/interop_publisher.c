@@ -1,0 +1,57 @@
+// Deterministic pose source. Runs against the same library on Linux or Android.
+#include "publisher.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static void sleep_ms(int ms)
+{
+    struct timespec delay = {.tv_nsec = ms * 1000000L};
+    nanosleep(&delay, NULL);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 6) {
+        fprintf(stderr, "usage: %s domain address topic cyclone|fastdds peer-or-empty\n", argv[0]);
+        return 2;
+    }
+    double pose[] = {.01, .02, .03, .04, .05, .06};
+    double twist[] = {.1, .2, .3, .4, .5, .6};
+    if (qn_open(atoi(argv[1]), argv[2], argv[3], argv[5], 1, !strcmp(argv[4], "fastdds"), 1, pose,
+                twist) != 0)
+        return 3;
+    int status = 4;
+    int ready = 0;
+    for (int i = 0; i < 1000 && !(ready && qn_readers()); i++) {
+        if (qn_poll_control() > 0)
+            ready = 1;
+        sleep_ms(10);
+    }
+    if (!ready || !qn_readers())
+        goto done;
+    if (qn_segment("quest_local_test", "quest_link") < 0)
+        goto done;
+    int fixed = 0;
+    for (int i = 0; i <= 350; i++) {
+        double t = i * .01;
+        double angle = 1.5707963267948966 + t;
+        double flip = (i % 2) ? -1 : 1;
+        pose_sample s = {t, t * t, 0, 0, {0, 0, flip * sin(angle / 2), flip * cos(angle / 2)}};
+        if (qn_poll_control() > 0)
+            fixed = 1;
+        if (i == 300 && qn_segment("quest_local_reset", "quest_link") < 0)
+            goto done;
+        if (qn_write(&s) < 0)
+            goto done;
+        sleep_ms(10);
+    }
+    status = fixed ? 0 : 5;
+done:
+    qn_close();
+    if (status)
+        fprintf(stderr, "interop publisher failure %d\n", status);
+    return status;
+}
