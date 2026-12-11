@@ -271,5 +271,12 @@ physical Ethernet dongle or measure the new Unity scene's tracking latency.
 The rebuilt Linux plugin delivered 351 synthetic poses in each of 42
 loopback tests on Humble, Jazzy and Lyrical. Each distribution tested
 both reliability settings for all four DDS writer/subscriber pairings
-over UDP, Fast DDS over TCP, and Zenoh over TCP and UDP. The updated
-ARM64 APK still requires on-device validation.
+over UDP, Fast DDS over TCP, and Zenoh over TCP and UDP.
+
+On 11 December 2026 the ARM64 `0.1.3-zenoh-dev` APK ran on a Quest 3S
+with reliable Zenoh over TCP, clock alignment and ROS 2 Lyrical. RViz
+subscribed directly to the headset writer. USB NCM and a wired Ethernet
+dongle each delivered 1,200 poses in a 10 s window. A further 60 s on
+Ethernet delivered 7,199 consecutive poses in one tracking segment. All
+60 clock reports confirmed synchronization. Zenoh UDP and Fast DDS TCP
+still require on-device validation.
