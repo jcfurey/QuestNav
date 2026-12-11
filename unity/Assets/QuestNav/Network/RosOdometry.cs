@@ -5,11 +5,12 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using UnityEngine;
 
 namespace QuestNav.Network
 {
-    /// <summary>Direct wired DDS transport for the headset's local visual-inertial odometry.</summary>
+    /// <summary>Direct wired DDS or Zenoh transport for local visual-inertial odometry.</summary>
     public sealed class RosOdometry : IDisposable
     {
         [Serializable]
@@ -22,7 +23,13 @@ namespace QuestNav.Network
             public bool alignClock = false;
             public string interfaceAddress = "";
             public string discoveryPeer = "";
+            // An omitted middleware preserves the original ddsVendor configuration.
+            public string middleware = "";
             public string ddsVendor = "cyclone";
+            public string wireProtocol = "";
+            public int fastddsTcpPort = 5100;
+            public int zenohPort = 7447;
+            public bool zenohHumble = false;
             public bool adaptiveCovariance = true;
             public bool reliable = true;
             public double[] poseVariance = { 1, 1, 1, 1, 1, 1 };
@@ -34,6 +41,38 @@ namespace QuestNav.Network
                 string path = Path.Combine(Application.persistentDataPath, "ros2.json");
                 if (File.Exists(path))
                     JsonUtility.FromJsonOverwrite(File.ReadAllText(path), settings);
+                if (string.IsNullOrEmpty(settings.middleware))
+                    settings.middleware = settings.ddsVendor;
+                if (string.IsNullOrEmpty(settings.wireProtocol))
+                    settings.wireProtocol = settings.middleware == "zenoh" ? "tcp" : "udp";
+                if (settings.wireProtocol != "tcp" && settings.wireProtocol != "udp")
+                    throw new ArgumentException("wireProtocol must be tcp or udp");
+                if (settings.middleware == "zenoh")
+                {
+                    if (
+                        string.IsNullOrEmpty(settings.discoveryPeer)
+                        || settings.zenohPort < 1
+                        || settings.zenohPort > 65535
+                    )
+                        throw new ArgumentException(
+                            "Zenoh requires discoveryPeer and zenohPort (1-65535)"
+                        );
+                }
+                else if (settings.middleware != "cyclone" && settings.middleware != "fastdds")
+                    throw new ArgumentException("middleware must be cyclone, fastdds or zenoh");
+                else if (settings.wireProtocol == "tcp")
+                {
+                    if (settings.middleware == "cyclone")
+                        throw new ArgumentException("This Cyclone DDS build supports UDP only");
+                    if (
+                        !string.IsNullOrEmpty(settings.discoveryPeer)
+                        || settings.fastddsTcpPort < 1
+                        || settings.fastddsTcpPort > 65535
+                    )
+                        throw new ArgumentException(
+                            "Fast DDS TCP listens on fastddsTcpPort (1-65535). Leave discoveryPeer empty"
+                        );
+                }
                 string ns = (settings.rosNamespace ?? "").Trim('/');
                 if (ns.Length > 0 && !Regex.IsMatch(ns, @"^[A-Za-z_][A-Za-z_0-9]*(/[A-Za-z_][A-Za-z_0-9]*)*$"))
                     throw new ArgumentException("Invalid ROS namespace");
@@ -57,7 +96,6 @@ namespace QuestNav.Network
                             || peer.AddressFamily != AddressFamily.InterNetwork
                         )
                     )
-                    || (settings.ddsVendor != "cyclone" && settings.ddsVendor != "fastdds")
                     || (
                         !string.IsNullOrEmpty(settings.interfaceAddress)
                         && (
@@ -106,13 +144,30 @@ namespace QuestNav.Network
         private static extern int qn_wired_address(StringBuilder output, int size);
 
         [DllImport(Library)]
-        private static extern int qn_open(
+        private static extern int qn_open_dds(
             int domain,
             string address,
             string topic,
             string peer,
             int reliable,
             int fast,
+            int tcpPort,
+            int adaptive,
+            double[] poseVariance,
+            double[] twistVariance
+        );
+
+        [DllImport(Library)]
+        private static extern int qn_open_zenoh(
+            int domain,
+            string address,
+            string topic,
+            string rosNamespace,
+            string router,
+            int port,
+            int udp,
+            int reliable,
+            int humble,
             int adaptive,
             double[] poseVariance,
             double[] twistVariance
@@ -154,6 +209,9 @@ namespace QuestNav.Network
         private double nextControlCheck;
         private double lastSample;
         private double nextNetworkCheck;
+        private Task<int> opening;
+        private string openingAddress;
+        private bool Zenoh => settings.middleware == "zenoh";
         public string Address { get; private set; }
         public string Status { get; private set; } = "Waiting for wired link";
 
@@ -163,6 +221,74 @@ namespace QuestNav.Network
         }
 
         public void ResetSegment() => parentFrame = null;
+
+        private int Open(string address)
+        {
+            int result = Zenoh
+                ? qn_open_zenoh(
+                    settings.domainId,
+                    address,
+                    settings.topic,
+                    settings.rosNamespace,
+                    settings.discoveryPeer,
+                    settings.zenohPort,
+                    settings.wireProtocol == "udp" ? 1 : 0,
+                    settings.reliable ? 1 : 0,
+                    settings.zenohHumble ? 1 : 0,
+                    settings.adaptiveCovariance ? 1 : 0,
+                    settings.poseVariance,
+                    settings.twistVariance
+                )
+                : qn_open_dds(
+                    settings.domainId,
+                    address,
+                    settings.topic,
+                    settings.discoveryPeer ?? "",
+                    settings.reliable ? 1 : 0,
+                    settings.middleware == "fastdds" ? 1 : 0,
+                    settings.wireProtocol == "tcp" ? settings.fastddsTcpPort : 0,
+                    settings.adaptiveCovariance ? 1 : 0,
+                    settings.poseVariance,
+                    settings.twistVariance
+                );
+            if (result == 0 && settings.alignClock)
+            {
+                result = qn_clock_open(settings.topic, Guid.NewGuid().ToString("N"));
+                if (result != 0)
+                    qn_close();
+            }
+            return result;
+        }
+
+        private void Opened(string address, int result)
+        {
+            if (result != 0)
+            {
+                Status = $"{settings.middleware} open failed ({result})";
+                return;
+            }
+            Address = address;
+            UpdateStatus();
+        }
+
+        private void UpdateStatus()
+        {
+            if (Address == null)
+            {
+                Status = "Waiting for wired link";
+                return;
+            }
+            int readers = qn_readers();
+            if (readers < 0 && Zenoh)
+            {
+                Dispose();
+                Status = "Zenoh disconnected, retrying";
+                return;
+            }
+            Status = Zenoh
+                ? $"Zenoh {settings.wireProtocol} {(readers > 0 ? "matched" : "waiting for reader")}"
+                : $"{settings.middleware} {settings.wireProtocol} readers: {readers}";
+        }
 
         private void CheckNetwork()
         {
@@ -180,39 +306,31 @@ namespace QuestNav.Network
                 Dispose();
                 if (address != null)
                 {
-                    int result = qn_open(
-                        settings.domainId,
-                        address,
-                        settings.topic,
-                        settings.discoveryPeer ?? "",
-                        settings.reliable ? 1 : 0,
-                        settings.ddsVendor == "fastdds" ? 1 : 0,
-                        settings.adaptiveCovariance ? 1 : 0,
-                        settings.poseVariance,
-                        settings.twistVariance
-                    );
-                    if (result == 0 && settings.alignClock)
+                    if (Zenoh || settings.wireProtocol == "tcp")
                     {
-                        result = qn_clock_open(settings.topic, Guid.NewGuid().ToString("N"));
-                        if (result != 0)
-                            qn_close();
+                        // Never wait for a router handshake on a render callback.
+                        Status = $"Connecting {settings.middleware} {settings.wireProtocol}";
+                        openingAddress = address;
+                        opening = Task.Run(() => Open(address));
                     }
-                    if (result != 0)
-                    {
-                        Status = $"DDS open failed ({result})";
-                        return;
-                    }
-                    Address = address;
+                    else
+                        Opened(address, Open(address));
+                    return;
                 }
             }
-            Status =
-                Address == null
-                    ? "Waiting for wired link"
-                    : $"{settings.ddsVendor} readers: {qn_readers()}";
+            UpdateStatus();
         }
 
         public void Maintain(double now)
         {
+            if (opening != null)
+            {
+                if (!opening.IsCompleted)
+                    return;
+                var task = opening;
+                opening = null;
+                Opened(openingAddress, task.GetAwaiter().GetResult());
+            }
             if (now >= nextNetworkCheck)
             {
                 nextNetworkCheck = now + 1;
@@ -262,7 +380,7 @@ namespace QuestNav.Network
             }
             if (result < 0)
             {
-                Status = $"DDS write failed ({result})";
+                Status = $"{settings.middleware} write failed ({result})";
                 if (newSegment)
                     ResetSegment();
                 return;
@@ -272,6 +390,13 @@ namespace QuestNav.Network
 
         public void Dispose()
         {
+            if (opening != null)
+            {
+                var task = opening;
+                opening = null;
+                if (task.GetAwaiter().GetResult() == 0)
+                    qn_close();
+            }
             if (Address != null)
                 qn_close();
             Address = null;

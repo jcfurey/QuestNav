@@ -1,11 +1,12 @@
 # QuestNav ROS 2 on the headset
 
-The Android scene starts a native DDS writer (Cyclone DDS by default) on `/quest/odom` in domain 0.
+The Android scene starts one native ROS 2 writer on `/quest/odom` in domain 0.
 The type is `nav_msgs/msg/Odometry`. Unity publishes the first center-eye anchor update per rendered frame while
 position tracking is valid. Network discovery, control polling and the HUD run
 after the pose callback. Frame names cross the native boundary once per segment. The Android ROS mode uses local
 VIO and runs independently of NT4, AprilTag alignment, and the FRC web server.
-The screen reports local tracked frame rate, wired IP, and matched DDS readers.
+The screen reports local tracked frame rate, wired IP, protocol and either
+the matched DDS reader count or a Zenoh match indicator.
 The stock FRC startup path is still available by clearing **Use Ros2 On Headset**
 on the QuestNav scene controller before building.
 
@@ -13,8 +14,7 @@ on the QuestNav scene controller before building.
 
 Use a USB-C Ethernet dongle on the robot network or configure a direct USB data
 cable as an NCM network interface. The app prefers USB NCM, then wired Ethernet,
-and checks for link changes once per second. The ROS subscriber must participate
-in DDS discovery on that interface. On multi-interface hosts configure the RMW
+and checks for link changes once per second. On multi-interface hosts configure the RMW
 to use the wired address. As an example with Cyclone DDS, start RViz and ROS
 tools from a shell configured after bringing up the direct USB network:
 
@@ -25,8 +25,8 @@ export CYCLONEDDS_URI='<CycloneDDS><Domain><General><Interfaces><NetworkInterfac
 ros2 topic hz /quest/odom --wall-time
 ```
 
-The writer uses volatile durability, depth one and reliable delivery with a 1 ms
-maximum writer blocking time. RViz can use reliable or best-effort subscriptions.
+The writer defaults to reliable QoS with volatile durability and depth one.
+DDS writers set a 1 ms maximum blocking time. RViz can use reliable or best-effort subscriptions.
 For best-effort-only delivery set `reliable` to false and select **Best Effort**
 on each subscriber. Domain, topic, child frame, interface and variances can be
 configured in the app's external files directory. For example, save this as
@@ -38,7 +38,8 @@ configured in the app's external files directory. For example, save this as
   "topic": "/quest/odom",
   "childFrame": "quest_link",
   "interfaceAddress": "",
-  "ddsVendor": "cyclone",
+  "middleware": "cyclone",
+  "wireProtocol": "udp",
   "discoveryPeer": "",
   "adaptiveCovariance": true,
   "reliable": true,
@@ -51,18 +52,86 @@ configured in the app's external files directory. For example, save this as
 adb -d push ros2.json /sdcard/Android/data/gg.QuestNav.QuestNav/files/ros2.json
 ```
 
-Select `"ddsVendor": "cyclone"` or `"ddsVendor": "fastdds"` in the **same APK**.
-Restart the app to change vendors. Both use UDPv4 on the selected interface.
-A blank interface selects the wired address automatically. An optional IPv4
-`discoveryPeer` seeds unicast discovery alongside normal discovery, for example
-`192.168.218.1` for direct USB. Configure the host to discover the headset on
-the same network and domain. On Humble, Jazzy and Lyrical, host processes can
-independently use `rmw_cyclonedds_cpp` or `rmw_fastrtps_cpp` through
-`RMW_IMPLEMENTATION`. Set it before starting each process. Restart the ROS CLI
-daemon when changing middleware in an existing shell.
+### Middleware and transport
 
-Each headset sharing a ROS domain needs a unique topic and child frame. The native publisher appears
-in ROS graph tools as a bare DDS endpoint.
+Restart the app after changing the file. A blank `interfaceAddress` selects
+the wired address automatically. `middleware` takes precedence over the old
+`ddsVendor` field, which remains supported. The default is Cyclone DDS over UDP.
+Give each headset a distinct topic and child frame. Set `RMW_IMPLEMENTATION`
+and `ROS_DOMAIN_ID` before starting each robot process and restart the ROS
+CLI daemon when changing middleware.
+
+| `middleware` | `wireProtocol` | `discoveryPeer` | Robot RMW |
+| --- | --- | --- | --- |
+| `cyclone` | `udp` | Optional robot IPv4 | Cyclone DDS or Fast DDS |
+| `fastdds` | `udp` (default) | Optional robot IPv4 | Cyclone DDS or Fast DDS |
+| `fastdds` | `tcp` | Empty | `rmw_fastrtps_cpp` with TCP profile |
+| `zenoh` | `tcp` (default) or `udp` | Required router IPv4 | `rmw_zenoh_cpp` |
+
+For UDP discovery both DDS vendors interoperate with `rmw_cyclonedds_cpp`
+and `rmw_fastrtps_cpp`. They appear as bare DDS endpoints. For Fast DDS TCP
+the headset listens on `fastddsTcpPort` (default 5100). Use the robot's
+`questnav_odom/config/fastdds_tcp.xml`
+with the intended robot allowlist and headset peer. Set
+`FASTDDS_DEFAULT_PROFILES_FILE` (older versions use `FASTRTPS_DEFAULT_PROFILES_FILE`)
+and `ROS_AUTOMATIC_DISCOVERY_RANGE=SYSTEM_DEFAULT` before starting the robot nodes.
+
+### Zenoh
+
+The APK runs a unicast zenoh-pico client on the headset. It implements the
+[ROS 2 Zenoh protocol](https://github.com/ros2/rmw_zenoh/blob/lyrical/docs/design.md)
+directly, including ROS graph liveliness, CDR payloads, type hashes, source
+timestamps, sequence numbers and publisher IDs. ROS nodes see
+`questnav_headset` under `rosNamespace`. All consumers use `rmw_zenoh_cpp`.
+No DDS bridge or additional odometry publisher is required.
+
+For the default USB NCM link use the following configuration. For Ethernet
+change `discoveryPeer` to the robot router's wired address. Set
+`zenohHumble` to true on Humble, which uses `TypeHashNotSupported` keys.
+Leave it false with Jazzy and Lyrical.
+
+```json
+{
+  "middleware": "zenoh",
+  "wireProtocol": "tcp",
+  "discoveryPeer": "192.168.218.1",
+  "zenohPort": 7447,
+  "zenohHumble": false,
+  "reliable": true
+}
+```
+
+With ROS sourced, run one router on the robot. Use the same exports in the
+other shells for the platform profile, RViz and ROS CLI.
+
+```sh
+export ROS_DOMAIN_ID=0
+export RMW_IMPLEMENTATION=rmw_zenoh_cpp
+ros2 run rmw_zenoh_cpp rmw_zenohd
+```
+
+```sh
+export ROS_DOMAIN_ID=0
+export RMW_IMPLEMENTATION=rmw_zenoh_cpp
+ros2 launch questnav_odom profile.launch.xml transport:=usb_native native_backend:=zenoh
+```
+
+For UDP set `"wireProtocol": "udp"`. Once the wired address is available,
+use this command in place of the router command above. Keep the loopback
+TCP listener for local robot clients. Adjust the wired IP and port as needed.
+
+```sh
+ZENOH_CONFIG_OVERRIDE='listen/endpoints=["tcp/127.0.0.1:7447","tcp/192.168.218.1:7447","udp/192.168.218.1:7447"]' \
+  ros2 run rmw_zenoh_cpp rmw_zenohd
+```
+
+The `reliable` boolean controls the advertised odometry QoS independently
+of the wire protocol. Choose TCP for reliable Zenoh delivery. The [RMW
+reliability policy](https://github.com/ros2/rmw_zenoh/blob/lyrical/docs/design.md#quality-of-service)
+cannot retransmit over a UDP-only link. Best effort over TCP keeps TCP's
+ordered delivery. The low-latency keep-last publisher can drop old data
+under congestion. A router outage triggers a fresh session, segment and
+clock fit after the client detects the disconnect.
 
 ## Robot namespaces and synchronized headers
 
@@ -74,12 +143,12 @@ An explicitly configured child frame is used verbatim. The default empty
 namespace retains `/quest/odom`, `quest_link`, and `quest_local_<id>`.
 
 Set `alignClock` to `true` and launch the matching host profile with
-`namespace:=fleet/alpha clock_alignment:=true` to stamp direct DDS odometry
-in robot system time. The robot sends a probe once per second. Both DDS
-vendors use volatile, best-effort `std_msgs/String` on the odometry topic's
+`namespace:=fleet/alpha clock_alignment:=true` to stamp native odometry
+in robot system time. The robot sends a probe once per second. All three
+backends use volatile, best-effort `std_msgs/String` on the odometry topic's
 `/clock_request` and `/clock_reply` subtopics (or `/q` and `/r` on long topic
 names). The Unity pose callback reads Android `CLOCK_BOOTTIME`. The headset
-records incoming probes on the DDS listener thread, replies in LateUpdate,
+records incoming probes on the middleware listener thread, replies in LateUpdate,
 and applies the affine model to each sample
 locally. Enabled mode withholds poses until a valid model arrives and again
 after expiry. Leave this option disabled when using an older host package.
@@ -126,46 +195,81 @@ headset restart uses `ros2.json` until another control snapshot arrives.
 
 ## Rebuild or test the native library
 
-The included ARM64 plugin statically links Eclipse Cyclone DDS 11.0.1 and
-eProsima Fast DDS 3.6.3. It uses the same odometry model and configuration
-parser with both backends. Third-party notices ship in StreamingAssets.
-Use Android NDK r27c, Ninja, CMake (tested with 3.22), and host Cyclone 11
-`idlc` on PATH. Build the native dependencies and the Unity plugin with:
+The included ARM64 plugin statically links Eclipse Cyclone DDS 11.0.1,
+eProsima Fast DDS 3.6.3 and Eclipse zenoh-pico 1.10.2. The three backends
+share the odometry model and configuration parser. Fast DDS and Zenoh also
+share the CDR serializer. Third-party notices ship in StreamingAssets.
+
+Use Android NDK r27c, Ninja, CMake 3.20+, GNU `patch`, the host xxHash
+header (`libxxhash-dev`) and host Cyclone 11 `idlc` on PATH. The xxHash header
+provides inline XXH3 for ROS graph endpoint IDs. CMake applies
+[the Pico fixes](zenoh-pico-1.10.2.patch) to build-local source copies to
+order handshake byte reads, drain retained queries before shutdown and
+release the unicast session on close. Rebuild the plugin before the Unity
+APK whenever the C ABI or middleware changes.
 
 ```sh
 git clone --branch v3.6.3 --recurse-submodules https://github.com/eProsima/Fast-DDS.git /tmp/quest-fastdds
 git clone --branch v0.7-4 https://github.com/foonathan/memory.git /tmp/quest-memory
 git clone --branch 11.0.1 https://github.com/eclipse-cyclonedds/cyclonedds.git /tmp/quest-cyclone
+git clone --branch 1.10.2 --depth 1 https://github.com/eclipse-zenoh/zenoh-pico.git /tmp/quest-zenoh-pico
 export FASTDDS_SOURCE=/tmp/quest-fastdds FOONATHAN_SOURCE=/tmp/quest-memory
 export CYCLONEDDS_SOURCE=/tmp/quest-cyclone
+export ZENOH_PICO_SOURCE=/tmp/quest-zenoh-pico
 export ANDROID_NDK_ROOT=/path/to/android-ndk-r27c
 native/ros2/build-fastdds-android.sh /tmp/quest-fast-build
 export FASTDDS_PREFIX=/tmp/quest-fast-build/install
 native/ros2/build-android.sh /tmp/quest-android-build
 ```
 
-Build the host variant to run the DDS interoperability test independently of
-Unity on a build host with Cyclone DDS 11, Fast DDS 3.6, Fast CDR 2 and
-nlohmann JSON headers (e.g. Lyrical). Subscriber machines only need ROS.
-Select an unused domain and an IPv4 address on the host's DDS interface:
+Build the Linux variant without Unity on a host with Cyclone DDS 11, Fast
+DDS 3.6, Fast CDR 2 and nlohmann JSON headers (e.g. Lyrical). Set
+`ZENOH_PICO_SOURCE` as above. The subscriber machine needs ROS with the chosen
+RMW. Select an unused domain and configure loopback discovery for local tests.
 
 ```sh
-cmake -S native/ros2 -B /tmp/questnav-dds-host -G Ninja -DQUESTNAV_TEST_PUBLISHER=ON
-cmake --build /tmp/questnav-dds-host
-ROS_DOMAIN_ID=89 python3 native/ros2/test_interop.py /tmp/questnav-dds-host/interop_publisher --vendor fastdds --address "$HOST_WIRED_IPV4"
+cmake -S native/ros2 -B /tmp/questnav-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DQUESTNAV_TEST_PUBLISHER=ON
+cmake --build /tmp/questnav-host
+export ROS_DOMAIN_ID=89
+python3 native/ros2/test_interop.py /tmp/questnav-host/interop_publisher --vendor fastdds --peer 127.0.0.1
 ```
 
-Repeat with `--vendor cyclone`. For a cross-device test, run the Python script
-without a publisher argument on the ROS host. On the headset run the ARM64
-`interop_publisher DOMAIN HEADSET_IP /questnav_test/odom VENDOR HOST_IP`
-alongside the plugin with `LD_LIBRARY_PATH` set to its directory. An isolated
-domain lets the production scene continue publishing throughout the test. The
-subscriber checks pose and body twist, adaptive residuals, a live JSON fixed
-override, alternating quaternion signs, and tracking segment resets.
+Repeat with `--vendor cyclone`. For Fast DDS TCP, use
+`--vendor fastdds --protocol tcp --port 5100` without `--peer` and configure the host's
+participant XML with loopback addresses. For Zenoh start a local router
+with TCP and UDP listeners on `127.0.0.1` and run the following commands.
 
-On 10 December 2026 the ARM64 library passed this bidirectional test on a Quest
-3S over USB NCM with all twelve combinations of headset vendor, host RMW and
+```sh
+export RMW_IMPLEMENTATION=rmw_zenoh_cpp
+python3 native/ros2/test_interop.py /tmp/questnav-host/interop_publisher --vendor zenoh --peer 127.0.0.1 --protocol tcp
+python3 native/ros2/test_interop.py /tmp/questnav-host/interop_publisher --vendor zenoh --peer 127.0.0.1 --protocol udp --best-effort
+```
+
+Add or remove `--best-effort` to test either QoS. The `questnav_odom`
+package also has clock, graph and router restart tests. Set
+`QUESTNAV_TEST_CLOCK_LIBRARY=/tmp/questnav-host/libquestnav_ros2.so`
+when running its test suite.
+
+For a cross-device test, run the Python script
+without a publisher argument on the ROS host. On the headset run the ARM64
+`interop_publisher DOMAIN HEADSET_IP /questnav_test/odom VENDOR PEER [RELIABLE PORT UDP HUMBLE]`
+alongside the plugin with `LD_LIBRARY_PATH` set to its directory. The final
+four arguments are all optional together. Boolean fields take 0 or 1.
+Use the robot address for the Zenoh peer and an empty peer for Fast DDS TCP.
+An isolated domain lets the production scene keep publishing during the test. The
+subscriber checks pose and body twist, retained configuration at startup,
+adaptive residuals, a live fixed override, alternating quaternion signs
+and tracking segment resets.
+
+On 10 December 2026 the earlier DDS-only ARM64 library passed this test on a Quest
+3S over USB NCM with all twelve combinations of DDS writer, host DDS RMW and
 ROS distribution (Humble, Jazzy and Lyrical). The standalone source uses
 synthetic poses. In a separate fixed-rate test both writers delivered 960 of
 960 samples at 120 Hz over eight seconds. The USB matrix does not exercise a
 physical Ethernet dongle or measure the new Unity scene's tracking latency.
+
+The rebuilt Linux plugin delivered 351 synthetic poses in each of 42
+loopback tests on Humble, Jazzy and Lyrical. Each distribution tested
+both reliability settings for all four DDS writer/subscriber pairings
+over UDP, Fast DDS over TCP, and Zenoh over TCP and UDP. The updated
+ARM64 APK still requires on-device validation.
