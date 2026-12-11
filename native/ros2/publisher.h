@@ -1,5 +1,6 @@
 // Native ABI used by Unity and the standalone interoperability test.
 #pragma once
+#include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -17,6 +18,11 @@ int qn_set_model(int adaptive, const double *pose, const double *twist);
 int qn_take_control(char *out, int capacity);
 int qn_write(const pose_sample *sample);
 int qn_readers(void);
+// Optional robot-time mode uses CLOCK_BOOTTIME at pose acquisition and for both probe stamps.
+int qn_clock_open(const char *topic, const char *session);
+double qn_sample_seconds(void);
+void qn_clock_tick(void);
+int qn_clock_ready(void);
 void qn_close(void);
 int qn_poll_control(void);
 void qn_restore_model(void);

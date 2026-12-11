@@ -1,5 +1,7 @@
 // Fast DDS wire endpoints for the shared headset odometry model.
 #include "fast_backend.h"
+#include "clock_align.h"
+#include <fastdds/dds/subscriber/DataReaderListener.hpp>
 #include <cstring>
 #include <fastcdr/Cdr.h>
 #include <fastcdr/FastBuffer.h>
@@ -28,28 +30,32 @@ class WireType : public TopicDataType
     explicit WireType(bool control) : control_(control)
     {
         set_name(control ? "std_msgs::msg::dds_::String_" : "nav_msgs::msg::dds_::Odometry_");
-        max_serialized_type_size = control ? 4096 : 1280;
+        max_serialized_type_size = control ? 16384 : 1280;
     }
     bool serialize(const void *const data, rtps::SerializedPayload_t &payload,
                    DataRepresentationId_t representation) override
     {
-        if (control_ || representation != XCDR_DATA_REPRESENTATION)
+        if (representation != XCDR_DATA_REPRESENTATION)
             return false;
         try {
             FastBuffer buffer(reinterpret_cast<char *>(payload.data), payload.max_size);
             Cdr cdr(buffer, Cdr::LITTLE_ENDIANNESS, eprosima::fastcdr::CdrVersion::XCDRv1);
             cdr.serialize_encapsulation();
-            const auto &m = *static_cast<const Odom *>(data);
-            cdr << m.header.stamp.sec << m.header.stamp.nanosec << m.header.frame_id
-                << m.child_frame_id;
-            const auto &p = m.pose.pose.position;
-            const auto &q = m.pose.pose.orientation;
-            cdr << p.x << p.y << p.z << q.x << q.y << q.z << q.w;
-            cdr.serialize_array(m.pose.covariance, 36);
-            const auto &v = m.twist.twist.linear;
-            const auto &w = m.twist.twist.angular;
-            cdr << v.x << v.y << v.z << w.x << w.y << w.z;
-            cdr.serialize_array(m.twist.covariance, 36);
+            if (control_) {
+                cdr << *static_cast<const std::string *>(data);
+            } else {
+                const auto &m = *static_cast<const Odom *>(data);
+                cdr << m.header.stamp.sec << m.header.stamp.nanosec << m.header.frame_id
+                    << m.child_frame_id;
+                const auto &p = m.pose.pose.position;
+                const auto &q = m.pose.pose.orientation;
+                cdr << p.x << p.y << p.z << q.x << q.y << q.z << q.w;
+                cdr.serialize_array(m.pose.covariance, 36);
+                const auto &v = m.twist.twist.linear;
+                const auto &w = m.twist.twist.angular;
+                cdr << v.x << v.y << v.z << w.x << w.y << w.z;
+                cdr.serialize_array(m.twist.covariance, 36);
+            }
             payload.encapsulation = CDR_LE;
             payload.length = static_cast<uint32_t>(cdr.get_serialized_data_length());
             return true;
@@ -103,7 +109,10 @@ class WireType : public TopicDataType
 
 DomainParticipant *participant;
 DataWriter *writer;
-DataReader *reader;
+DataReader *reader, *clock_reader;
+DataWriter *clock_writer;
+Publisher *publisher;
+Subscriber *subscriber;
 } // namespace
 
 int fast_open(int domain, const char *address, const char *topic, const char *control,
@@ -129,8 +138,8 @@ int fast_open(int domain, const char *address, const char *topic, const char *co
     config.register_type(participant);
     auto *t = participant->create_topic(topic, odom.get_type_name(), TOPIC_QOS_DEFAULT);
     auto *c = participant->create_topic(control, config.get_type_name(), TOPIC_QOS_DEFAULT);
-    auto *pub = participant->create_publisher(PUBLISHER_QOS_DEFAULT);
-    auto *sub = participant->create_subscriber(SUBSCRIBER_QOS_DEFAULT);
+    publisher = participant->create_publisher(PUBLISHER_QOS_DEFAULT);
+    subscriber = participant->create_subscriber(SUBSCRIBER_QOS_DEFAULT);
     DataWriterQos wq;
     wq.reliability().kind = reliable ? RELIABLE_RELIABILITY_QOS : BEST_EFFORT_RELIABILITY_QOS;
     wq.reliability().max_blocking_time = {0, 1000000};
@@ -144,8 +153,8 @@ int fast_open(int domain, const char *address, const char *topic, const char *co
     rq.history().depth = 1;
     constexpr char string_hash[] = QN_STRING_HASH;
     rq.user_data().assign(string_hash, string_hash + sizeof(string_hash) - 1);
-    writer = pub && t ? pub->create_datawriter(t, wq) : nullptr;
-    reader = sub && c ? sub->create_datareader(c, rq) : nullptr;
+    writer = publisher && t ? publisher->create_datawriter(t, wq) : nullptr;
+    reader = subscriber && c ? subscriber->create_datareader(c, rq) : nullptr;
     if (reader && writer)
         return 0;
     fast_close();
@@ -160,7 +169,10 @@ void fast_close()
     }
     participant = nullptr;
     writer = nullptr;
-    reader = nullptr;
+    reader = clock_reader = nullptr;
+    clock_writer = nullptr;
+    publisher = nullptr;
+    subscriber = nullptr;
 }
 
 int fast_readers()
@@ -171,13 +183,52 @@ int fast_readers()
 
 int fast_write(const Odom *message) { return writer->write(message) == RETCODE_OK ? 0 : -1; }
 
-int fast_take_control(char *output, int capacity)
+static int take_string(DataReader *source, char *output, int capacity)
 {
     std::string value;
     SampleInfo info;
-    if (reader->take_next_sample(&value, &info) != RETCODE_OK || !info.valid_data ||
+    if (source->take_next_sample(&value, &info) != RETCODE_OK || !info.valid_data ||
         value.size() >= static_cast<size_t>(capacity))
         return 0;
     std::memcpy(output, value.c_str(), value.size() + 1);
     return 1;
+}
+
+int fast_take_control(char *out, int capacity) { return take_string(reader, out, capacity); }
+
+namespace {
+class ClockListener : public DataReaderListener
+{
+    void on_data_available(DataReader *source) override
+    {
+        char text[2048];
+        if (take_string(source, text, sizeof(text)))
+            qn_clock_received(text);
+    }
+};
+ClockListener clock_listener;
+} // namespace
+
+int fast_clock_open(const char *query, const char *reply)
+{
+    const char *type = "std_msgs::msg::dds_::String_";
+    auto *q = participant->create_topic(query, type, TOPIC_QOS_DEFAULT);
+    auto *r = participant->create_topic(reply, type, TOPIC_QOS_DEFAULT);
+    DataReaderQos rq;
+    DataWriterQos wq;
+    rq.reliability().kind = wq.reliability().kind = BEST_EFFORT_RELIABILITY_QOS;
+    rq.history().depth = wq.history().depth = 1;
+    wq.representation().m_value = {XCDR_DATA_REPRESENTATION};
+    constexpr char hash[] = QN_STRING_HASH;
+    rq.user_data().assign(hash, hash + sizeof(hash) - 1);
+    wq.user_data().assign(hash, hash + sizeof(hash) - 1);
+    clock_reader = q ? subscriber->create_datareader(q, rq, &clock_listener, StatusMask::data_available()) : nullptr;
+    clock_writer = r ? publisher->create_datawriter(r, wq) : nullptr;
+    return clock_reader && clock_writer ? 0 : -1;
+}
+
+int fast_clock_send(const char *text)
+{
+    const std::string value(text);
+    return clock_writer->write(&value) == RETCODE_OK ? 0 : -1;
 }

@@ -64,9 +64,29 @@ daemon when changing middleware in an existing shell.
 Each headset sharing a ROS domain needs a unique topic and child frame. The native publisher appears
 in ROS graph tools as a bare DDS endpoint.
 
+## Robot namespaces and synchronized headers
+
+Set `rosNamespace` to the robot namespace (for example `fleet/alpha`) and use
+the relative topic `quest/odom` to publish `/fleet/alpha/quest/odom`. An
+explicit absolute topic preserves its full name. An omitted child frame is
+`fleet/alpha/quest_link` and segment names begin `fleet/alpha/quest_local_`.
+An explicitly configured child frame is used verbatim. The default empty
+namespace retains `/quest/odom`, `quest_link`, and `quest_local_<id>`.
+
+Set `alignClock` to `true` and launch the matching host profile with
+`namespace:=fleet/alpha clock_alignment:=true` to stamp direct DDS odometry
+in robot system time. The robot sends a probe once per second. Both DDS
+vendors use volatile, best-effort `std_msgs/String` on the odometry topic's
+`/clock_request` and `/clock_reply` subtopics (or `/q` and `/r` on long topic
+names). The Unity pose callback reads Android `CLOCK_BOOTTIME`. The headset
+records incoming probes on the DDS listener thread, replies in LateUpdate,
+and applies the affine model to each sample
+locally. Enabled mode withholds poses until a valid model arrives and again
+after expiry. Leave this option disabled when using an older host package.
+
 ## Timestamps, frames and covariance
 
-The header stamp anchors the app's monotonic sample time to the headset wall
+By default the header stamp anchors the app's monotonic sample time to the headset wall
 clock at the start of each tracking segment. It represents the application's
 pose read. For one-way latency measurements synchronize headset and subscriber
 clocks independently. Tracking loss, recenter, link changes and gaps longer

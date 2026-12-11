@@ -1,5 +1,6 @@
 // QuestNav's Unity main thread owns one publisher and calls these functions serially.
 #include "fast_backend.h"
+#include "clock_align.h"
 #include <arpa/inet.h>
 #include <dds/dds.h>
 #include <ifaddrs.h>
@@ -13,6 +14,7 @@
 #include "publisher.h"
 
 static dds_entity_t domain, writer, control_reader;
+static dds_entity_t participant, clock_reader, clock_writer;
 static bool using_fast, opened, adaptive, have_velocity;
 static char *parent_frame, *child_frame;
 static double pose_floor[6], twist_floor[6], pose_extra[6], twist_extra[6];
@@ -61,6 +63,8 @@ void qn_close(void)
         fast_close();
     if (domain > 0)
         dds_delete(domain);
+    qn_clock_close();
+    participant = clock_reader = clock_writer = 0;
     domain = writer = control_reader = 0;
     free(parent_frame);
     free(child_frame);
@@ -115,7 +119,7 @@ int qn_open(int domain_id, const char *address, const char *topic, const char *p
     domain = dds_create_domain(domain_id, config);
     if (domain < 0)
         return domain;
-    dds_entity_t p = dds_create_participant(domain_id, NULL, NULL);
+    dds_entity_t p = participant = dds_create_participant(domain_id, NULL, NULL);
     dds_entity_t t =
         p < 0 ? p : dds_create_topic(p, &nav_msgs_msg_dds__Odometry__desc, topic_name, NULL, NULL);
     dds_qos_t *qos = dds_create_qos();
@@ -141,22 +145,68 @@ int qn_open(int domain_id, const char *address, const char *topic, const char *p
     return 0;
 }
 
-int qn_take_control(char *out, int capacity)
+static int take_string(dds_entity_t reader, char *out, int capacity)
 {
-    if (!opened || capacity < 1)
-        return 0;
-    if (using_fast)
-        return fast_take_control(out, capacity);
     void *sample = NULL;
     dds_sample_info_t info;
-    if (dds_take(control_reader, &sample, &info, 1, 1) != 1)
+    if (dds_take(reader, &sample, &info, 1, 1) != 1)
         return 0;
     const char *value = info.valid_data ? ((std_msgs_msg_dds__String_ *)sample)->data : NULL;
     int ok = value && strlen(value) < (size_t)capacity;
     if (ok)
         strcpy(out, value);
-    dds_return_loan(control_reader, &sample, 1);
+    dds_return_loan(reader, &sample, 1);
     return ok;
+}
+
+int qn_take_control(char *out, int capacity)
+{
+    if (!opened || capacity < 1)
+        return 0;
+    return using_fast ? fast_take_control(out, capacity) : take_string(control_reader, out, capacity);
+}
+
+static void clock_received(dds_entity_t reader, void *unused)
+{
+    (void)unused;
+    char text[2048];
+    if (take_string(reader, text, sizeof(text)))
+        qn_clock_received(text);
+}
+
+int qn_clock_endpoints(const char *topic)
+{
+    if (!opened || !topic || strlen(topic) > 250)
+        return -1;
+    char q[256], r[256];
+    int short_name = strlen(topic) > 235;
+    snprintf(q, sizeof(q), "rt%s%s", topic, short_name ? "/q" : "/clock_request");
+    snprintf(r, sizeof(r), "rt%s%s", topic, short_name ? "/r" : "/clock_reply");
+    if (using_fast)
+        return fast_clock_open(q, r);
+    dds_entity_t qt = dds_create_topic(participant, &std_msgs_msg_dds__String__desc, q, NULL, NULL);
+    dds_entity_t rt = dds_create_topic(participant, &std_msgs_msg_dds__String__desc, r, NULL, NULL);
+    dds_qos_t *qos = dds_create_qos();
+    dds_qset_history(qos, DDS_HISTORY_KEEP_LAST, 1);
+    dds_qset_reliability(qos, DDS_RELIABILITY_BEST_EFFORT, DDS_MSECS(1));
+    dds_qset_userdata(qos, QN_STRING_HASH, sizeof(QN_STRING_HASH) - 1);
+    dds_listener_t *listener = dds_create_listener(NULL);
+    dds_lset_data_available(listener, clock_received);
+    clock_reader = qt < 0 ? qt : dds_create_reader(participant, qt, qos, listener);
+    dds_delete_listener(listener);
+    clock_writer = rt < 0 ? rt : dds_create_writer(participant, rt, qos, NULL);
+    dds_delete_qos(qos);
+    return clock_reader > 0 && clock_writer > 0 ? 0 : -1;
+}
+
+void qn_clock_send(const char *text)
+{
+    if (using_fast) {
+        fast_clock_send(text);
+    } else {
+        std_msgs_msg_dds__String_ sample = {(char *)text};
+        dds_write(clock_writer, &sample);
+    }
 }
 
 int qn_readers(void)
@@ -223,9 +273,14 @@ int qn_write(const pose_sample *s)
     if (have_previous && dt <= 0)
         return DDS_RETCODE_BAD_PARAMETER;
     const int64_t sample_ns = llround(s->seconds * 1e9);
-    if (!have_previous)
-        clock_offset = dds_time() - sample_ns;
-    const int64_t stamp = clock_offset + sample_ns;
+    int64_t stamp = qn_clock_stamp(sample_ns);
+    if (stamp == 0)
+        return 1;
+    if (stamp < 0) {
+        if (!have_previous)
+            clock_offset = dds_time() - sample_ns;
+        stamp = clock_offset + sample_ns;
+    }
     msg.header.stamp.sec = (int32_t)(stamp / DDS_NSECS_IN_SEC);
     msg.header.stamp.nanosec = (uint32_t)(stamp % DDS_NSECS_IN_SEC);
     msg.pose.pose.position = (geometry_msgs_msg_dds__Point_){s->x, s->y, s->z};

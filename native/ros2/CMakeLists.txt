@@ -10,7 +10,7 @@ find_program(HOST_IDLC idlc REQUIRED NO_CMAKE_FIND_ROOT_PATH)
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/Odometry.c ${CMAKE_CURRENT_BINARY_DIR}/Odometry.h
   COMMAND ${HOST_IDLC} -o ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/Odometry.idl
   DEPENDS Odometry.idl VERBATIM)
-add_library(questnav_ros2 SHARED publisher.c covariance_config.cpp fast_backend.cpp ${CMAKE_CURRENT_BINARY_DIR}/Odometry.c)
+add_library(questnav_ros2 SHARED publisher.c clock_align.cpp covariance_config.cpp fast_backend.cpp ${CMAKE_CURRENT_BINARY_DIR}/Odometry.c)
 target_include_directories(questnav_ros2 PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${NLOHMANN_INCLUDE_DIR})
 target_link_libraries(questnav_ros2 PRIVATE CycloneDDS::ddsc fastdds fastcdr m)
 if(ANDROID)

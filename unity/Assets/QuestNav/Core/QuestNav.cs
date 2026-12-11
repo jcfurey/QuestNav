@@ -577,7 +577,7 @@ namespace QuestNav.Core
             if (rosOdometry == null || lastRosFrame == Time.frameCount)
                 return;
             lastRosFrame = Time.frameCount;
-            double now = Time.realtimeSinceStartupAsDouble;
+            double now = rosOdometry.SampleTime();
             bool tracking = OVRManager.tracker != null && OVRManager.tracker.isPositionTracked;
             if (hadTracking && !tracking)
                 trackingLostEvents++;

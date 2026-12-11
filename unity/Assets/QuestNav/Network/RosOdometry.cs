@@ -16,8 +16,10 @@ namespace QuestNav.Network
         public class Settings
         {
             public int domainId = 0;
-            public string topic = "/quest/odom";
-            public string childFrame = "quest_link";
+            public string rosNamespace = "";
+            public string topic = "quest/odom";
+            public string childFrame = "";
+            public bool alignClock = false;
             public string interfaceAddress = "";
             public string discoveryPeer = "";
             public string ddsVendor = "cyclone";
@@ -32,6 +34,15 @@ namespace QuestNav.Network
                 string path = Path.Combine(Application.persistentDataPath, "ros2.json");
                 if (File.Exists(path))
                     JsonUtility.FromJsonOverwrite(File.ReadAllText(path), settings);
+                string ns = (settings.rosNamespace ?? "").Trim('/');
+                if (ns.Length > 0 && !Regex.IsMatch(ns, @"^[A-Za-z_][A-Za-z_0-9]*(/[A-Za-z_][A-Za-z_0-9]*)*$"))
+                    throw new ArgumentException("Invalid ROS namespace");
+                settings.rosNamespace = ns;
+                string prefix = ns.Length == 0 ? "" : ns + "/";
+                if (!string.IsNullOrEmpty(settings.topic) && !settings.topic.StartsWith("/"))
+                    settings.topic = "/" + prefix + settings.topic;
+                if (string.IsNullOrEmpty(settings.childFrame))
+                    settings.childFrame = prefix + "quest_link";
                 if (
                     settings.domainId < 0
                     || settings.domainId > 232
@@ -120,6 +131,21 @@ namespace QuestNav.Network
         private static extern int qn_readers();
 
         [DllImport(Library)]
+        private static extern int qn_clock_open(string topic, string session);
+
+        [DllImport(Library)]
+        private static extern void qn_clock_tick();
+
+        [DllImport(Library)]
+        private static extern int qn_clock_ready();
+
+        [DllImport(Library)]
+        private static extern double qn_sample_seconds();
+
+        public double SampleTime() =>
+            settings.alignClock ? qn_sample_seconds() : Time.realtimeSinceStartupAsDouble;
+
+        [DllImport(Library)]
         private static extern void qn_close();
 
         private readonly Settings settings;
@@ -165,6 +191,12 @@ namespace QuestNav.Network
                         settings.poseVariance,
                         settings.twistVariance
                     );
+                    if (result == 0 && settings.alignClock)
+                    {
+                        result = qn_clock_open(settings.topic, Guid.NewGuid().ToString("N"));
+                        if (result != 0)
+                            qn_close();
+                    }
                     if (result != 0)
                     {
                         Status = $"DDS open failed ({result})";
@@ -186,6 +218,8 @@ namespace QuestNav.Network
                 nextNetworkCheck = now + 1;
                 CheckNetwork();
             }
+            if (Address != null && settings.alignClock)
+                qn_clock_tick();
             if (Address == null || now < nextControlCheck)
                 return;
             nextControlCheck = now + 0.1;
@@ -195,7 +229,7 @@ namespace QuestNav.Network
 
         public void Update(double now, bool tracking, Vector3 position, Quaternion rotation)
         {
-            if (!tracking || Address == null)
+            if (!tracking || Address == null || (settings.alignClock && qn_clock_ready() == 0))
             {
                 ResetSegment();
                 return;
@@ -203,7 +237,8 @@ namespace QuestNav.Network
             bool newSegment = parentFrame == null || now - lastSample > 1;
             if (newSegment)
             {
-                parentFrame = "quest_local_" + Guid.NewGuid().ToString("N");
+                string prefix = settings.rosNamespace.Length == 0 ? "" : settings.rosNamespace + "/";
+                parentFrame = prefix + "quest_local_" + Guid.NewGuid().ToString("N");
                 if (qn_segment(parentFrame, settings.childFrame) < 0)
                     throw new ArgumentException("Invalid ROS frame");
             }
@@ -220,6 +255,11 @@ namespace QuestNav.Network
                 qw = rotation.w,
             };
             int result = qn_write(ref sample);
+            if (result == 1)
+            {
+                ResetSegment();
+                return;
+            }
             if (result < 0)
             {
                 Status = $"DDS write failed ({result})";
