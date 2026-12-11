@@ -13,6 +13,12 @@ typedef struct {
 } pose_sample;
 int qn_open(int domain, const char *address, const char *topic, const char *peer, int reliable,
             int fast, int adaptive, const double *pose_variance, const double *twist_variance);
+int qn_open_dds(int domain, const char *address, const char *topic, const char *peer, int reliable,
+                int fast, int tcp_port, int adaptive, const double *pose_variance,
+                const double *twist_variance);
+int qn_open_zenoh(int domain, const char *address, const char *topic, const char *ns,
+                  const char *router, int port, int udp, int reliable, int humble, int adaptive,
+                  const double *pose_variance, const double *twist_variance);
 int qn_segment(const char *parent, const char *child);
 int qn_set_model(int adaptive, const double *pose, const double *twist);
 int qn_take_control(char *out, int capacity);

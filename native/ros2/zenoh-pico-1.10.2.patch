@@ -1,0 +1,32 @@
+--- a/protocol/codec.c
++++ b/protocol/codec.c
+@@ -91,3 +91,5 @@
+     }
+-    *u16 = _z_zbuf_read(zbf) + (uint16_t)(_z_zbuf_read(zbf) << 8);
++    /* QuestNav: consume low byte first. */
++    const uint8_t low = _z_zbuf_read(zbf);
++    *u16 = (uint16_t)(low | (_z_zbuf_read(zbf) << 8));
+     _z_host_u16_from_le_u16(u16);
+--- a/session/utils.c
++++ b/session/utils.c
+@@ -194,2 +194,7 @@
+     _z_flush_local_resources(zn);
++    /* QuestNav: the control subscriber waits for pending history on drop.
++     * Its cancel handler cannot upgrade an already-closed session. */
++#if Z_FEATURE_QUERY == 1
++    _z_flush_pending_queries(zn);
++#endif
+ #if Z_FEATURE_SUBSCRIPTION == 1
+@@ -200,5 +205,2 @@
+     _z_flush_session_queryable(zn);
+-#endif
+-#if Z_FEATURE_QUERY == 1
+-    _z_flush_pending_queries(zn);
+ #endif
+@@ -243,2 +245,6 @@
+     _z_session_transport_mutex_lock(zn);
++    /* QuestNav: release the UDP peer without waiting for lease expiry. */
++    if (zn->_tp._type == _Z_TRANSPORT_UNICAST_TYPE) {
++        (void)_z_transport_close(&zn->_tp, _Z_CLOSE_GENERIC);
++    }
+     _z_transport_clear(&zn->_tp);

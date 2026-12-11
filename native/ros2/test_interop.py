@@ -20,8 +20,10 @@ def run(args):
     seen = []
     qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                      durability=DurabilityPolicy.TRANSIENT_LOCAL)
-    control = node.create_publisher(String, args.topic + '/covariance_config', qos)
-    ready = False
+    suffix = '/covariance_config' if len(args.topic) <= 235 else '/c'
+    control = node.create_publisher(String, args.topic + suffix, qos)
+    # The native reader must retrieve the retained value as a late joiner.
+    control.publish(String(data='{"mode":"headset"}'))
     switched = False
 
     def receive(msg):
@@ -33,17 +35,19 @@ def run(args):
                 twistVariance=[.1, .2, .3, .4, .5, .6]))))
             switched = True
 
-    node.create_subscription(Odometry, args.topic, receive, 20)
+    reliability = ReliabilityPolicy.BEST_EFFORT if args.best_effort else ReliabilityPolicy.RELIABLE
+    node.create_subscription(Odometry, args.topic, receive,
+                             QoSProfile(depth=20, reliability=reliability))
     proc = None
     try:
         if args.publisher:
-            proc = subprocess.Popen([args.publisher, os.environ['ROS_DOMAIN_ID'], args.address,
-                                     args.topic, args.vendor, args.peer])
+            proc = subprocess.Popen([
+                args.publisher, os.getenv('ROS_DOMAIN_ID', '0'), args.address,
+                args.topic, args.vendor, args.peer, str(int(not args.best_effort)),
+                str(args.port), str(int(args.protocol == 'udp')),
+                str(int(os.getenv('ROS_DISTRO') == 'humble'))])
         deadline = time.monotonic() + 22
         while time.monotonic() < deadline:
-            if not ready and node.count_publishers(args.topic):
-                control.publish(String(data='{"mode":"headset"}'))
-                ready = True
             rclpy.spin_once(node, timeout_sec=.05)
             if seen and seen[-1][1].pose.pose.position.x >= 12.24:
                 break
@@ -94,5 +98,13 @@ if __name__ == '__main__':
     parser.add_argument('--address', default='127.0.0.1')
     parser.add_argument('--peer', default='')
     parser.add_argument('--topic', default='/questnav_test/odom')
-    parser.add_argument('--vendor', choices=['cyclone', 'fastdds'], default='cyclone')
-    run(parser.parse_args())
+    parser.add_argument('--vendor', choices=['cyclone', 'fastdds', 'zenoh'], default='cyclone')
+    parser.add_argument('--best-effort', action='store_true')
+    parser.add_argument('--port', type=int)
+    parser.add_argument('--protocol', choices=['tcp', 'udp'])
+    options = parser.parse_args()
+    if options.port is None:
+        options.port = 7447 if options.vendor == 'zenoh' else 5100
+    if options.protocol is None:
+        options.protocol = 'tcp' if options.vendor == 'zenoh' else 'udp'
+    run(options)

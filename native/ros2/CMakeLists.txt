@@ -5,14 +5,16 @@ find_path(NLOHMANN_INCLUDE_DIR nlohmann/json.hpp REQUIRED)
 find_package(fastdds 3.6 REQUIRED)
 find_package(fastcdr 2 REQUIRED)
 find_package(CycloneDDS 11 REQUIRED)
+include(zenoh.cmake)
 # idlc runs on the build host, including when cross-compiling for Android.
 find_program(HOST_IDLC idlc REQUIRED NO_CMAKE_FIND_ROOT_PATH)
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/Odometry.c ${CMAKE_CURRENT_BINARY_DIR}/Odometry.h
   COMMAND ${HOST_IDLC} -o ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/Odometry.idl
   DEPENDS Odometry.idl VERBATIM)
-add_library(questnav_ros2 SHARED publisher.c clock_align.cpp covariance_config.cpp fast_backend.cpp ${CMAKE_CURRENT_BINARY_DIR}/Odometry.c)
+add_library(questnav_ros2 SHARED publisher.c clock_align.cpp covariance_config.cpp fast_backend.cpp
+  zenoh_backend.cpp ${CMAKE_CURRENT_BINARY_DIR}/Odometry.c)
 target_include_directories(questnav_ros2 PRIVATE ${CMAKE_CURRENT_BINARY_DIR} ${NLOHMANN_INCLUDE_DIR})
-target_link_libraries(questnav_ros2 PRIVATE CycloneDDS::ddsc fastdds fastcdr m)
+target_link_libraries(questnav_ros2 PRIVATE CycloneDDS::ddsc fastdds fastcdr zenohpico::lib m)
 if(ANDROID)
   target_link_options(questnav_ros2 PRIVATE -Wl,-z,max-page-size=16384 -Wl,--exclude-libs,ALL)
 endif()

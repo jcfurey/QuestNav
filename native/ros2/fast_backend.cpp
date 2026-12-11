@@ -1,6 +1,7 @@
 // Fast DDS wire endpoints for the shared headset odometry model.
 #include "fast_backend.h"
 #include "clock_align.h"
+#include "wire.hpp"
 #include <fastdds/dds/subscriber/DataReaderListener.hpp>
 #include <cstring>
 #include <fastcdr/Cdr.h>
@@ -13,6 +14,7 @@
 #include <fastdds/dds/subscriber/Subscriber.hpp>
 #include <fastdds/dds/topic/TypeSupport.hpp>
 #include <fastdds/rtps/transport/UDPv4TransportDescriptor.hpp>
+#include <fastdds/rtps/transport/TCPv4TransportDescriptor.hpp>
 #include <fastdds/utils/IPLocator.hpp>
 #include <string>
 
@@ -44,17 +46,7 @@ class WireType : public TopicDataType
             if (control_) {
                 cdr << *static_cast<const std::string *>(data);
             } else {
-                const auto &m = *static_cast<const Odom *>(data);
-                cdr << m.header.stamp.sec << m.header.stamp.nanosec << m.header.frame_id
-                    << m.child_frame_id;
-                const auto &p = m.pose.pose.position;
-                const auto &q = m.pose.pose.orientation;
-                cdr << p.x << p.y << p.z << q.x << q.y << q.z << q.w;
-                cdr.serialize_array(m.pose.covariance, 36);
-                const auto &v = m.twist.twist.linear;
-                const auto &w = m.twist.twist.angular;
-                cdr << v.x << v.y << v.z << w.x << w.y << w.z;
-                cdr.serialize_array(m.twist.covariance, 36);
+                write_odometry(cdr, *static_cast<const Odom *>(data));
             }
             payload.encapsulation = CDR_LE;
             payload.length = static_cast<uint32_t>(cdr.get_serialized_data_length());
@@ -116,20 +108,37 @@ Subscriber *subscriber;
 } // namespace
 
 int fast_open(int domain, const char *address, const char *topic, const char *control,
-              const char *peer, int reliable)
+              const char *peer, int reliable, int tcp_port)
+try
 {
     DomainParticipantQos pq;
     pq.name("QuestNav");
-    auto udp = std::make_shared<rtps::UDPv4TransportDescriptor>();
-    udp->interfaceWhiteList.emplace_back(address);
-    if (*peer) {
-        rtps::Locator_t locator;
-        locator.kind = LOCATOR_KIND_UDPv4;
-        eprosima::fastdds::rtps::IPLocator::setIPv4(locator, peer);
-        pq.wire_protocol().builtin.initialPeersList.push_back(locator);
-    }
     pq.transport().use_builtin_transports = false;
-    pq.transport().user_transports.push_back(udp);
+    if (tcp_port) {
+        // Each robot process can connect to the same wired headset listener.
+        auto tcp = std::make_shared<rtps::TCPv4TransportDescriptor>();
+        tcp->interfaceWhiteList.emplace_back(address);
+        tcp->add_listener_port(static_cast<uint16_t>(tcp_port));
+        tcp->enable_tcp_nodelay = true;
+        rtps::Locator_t locator;
+        locator.kind = LOCATOR_KIND_TCPv4;
+        rtps::IPLocator::setIPv4(locator, address);
+        rtps::IPLocator::setPhysicalPort(locator, static_cast<uint16_t>(tcp_port));
+        rtps::IPLocator::setLogicalPort(locator, static_cast<uint16_t>(tcp_port));
+        pq.wire_protocol().builtin.metatrafficUnicastLocatorList.push_back(locator);
+        pq.wire_protocol().default_unicast_locator_list.push_back(locator);
+        pq.transport().user_transports.push_back(tcp);
+    } else {
+        auto udp = std::make_shared<rtps::UDPv4TransportDescriptor>();
+        udp->interfaceWhiteList.emplace_back(address);
+        if (*peer) {
+            rtps::Locator_t locator;
+            locator.kind = LOCATOR_KIND_UDPv4;
+            rtps::IPLocator::setIPv4(locator, peer);
+            pq.wire_protocol().builtin.initialPeersList.push_back(locator);
+        }
+        pq.transport().user_transports.push_back(udp);
+    }
     participant = DomainParticipantFactory::get_instance()->create_participant(domain, pq);
     if (!participant)
         return -1;
@@ -157,6 +166,9 @@ int fast_open(int domain, const char *address, const char *topic, const char *co
     reader = subscriber && c ? subscriber->create_datareader(c, rq) : nullptr;
     if (reader && writer)
         return 0;
+    fast_close();
+    return -1;
+} catch (...) {
     fast_close();
     return -1;
 }

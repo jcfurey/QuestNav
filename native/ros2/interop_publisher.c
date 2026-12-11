@@ -14,14 +14,25 @@ static void sleep_ms(int ms)
 
 int main(int argc, char **argv)
 {
-    if (argc != 6) {
-        fprintf(stderr, "usage: %s domain address topic cyclone|fastdds peer-or-empty\n", argv[0]);
+    if (argc != 6 && argc != 10) {
+        fprintf(stderr, "usage: %s domain address topic cyclone|fastdds|zenoh peer-or-empty "
+                        "[reliable port udp humble]\n", argv[0]);
         return 2;
     }
     double pose[] = {.01, .02, .03, .04, .05, .06};
     double twist[] = {.1, .2, .3, .4, .5, .6};
-    if (qn_open(atoi(argv[1]), argv[2], argv[3], argv[5], 1, !strcmp(argv[4], "fastdds"), 1, pose,
-                twist) != 0)
+    int reliable = argc == 6 || atoi(argv[6]);
+    int opened;
+    if (!strcmp(argv[4], "zenoh")) {
+        opened = qn_open_zenoh(atoi(argv[1]), argv[2], argv[3], "", argv[5],
+                               argc == 6 ? 7447 : atoi(argv[7]), argc == 10 && atoi(argv[8]),
+                               reliable, argc == 10 && atoi(argv[9]), 1, pose, twist);
+    } else {
+        int tcp_port = argc == 10 && !atoi(argv[8]) ? atoi(argv[7]) : 0;
+        opened = qn_open_dds(atoi(argv[1]), argv[2], argv[3], argv[5], reliable,
+                             !strcmp(argv[4], "fastdds"), tcp_port, 1, pose, twist);
+    }
+    if (opened != 0)
         return 3;
     int status = 4;
     int ready = 0;
@@ -30,8 +41,10 @@ int main(int argc, char **argv)
             ready = 1;
         sleep_ms(10);
     }
-    if (!ready || !qn_readers())
+    if (!ready || qn_readers() <= 0) {
+        fprintf(stderr, "waiting for readers (%d) and retained config (%d)\n", qn_readers(), ready);
         goto done;
+    }
     if (qn_segment("quest_local_test", "quest_link") < 0)
         goto done;
     int fixed = 0;

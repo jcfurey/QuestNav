@@ -1,5 +1,6 @@
 // QuestNav's Unity main thread owns one publisher and calls these functions serially.
 #include "fast_backend.h"
+#include "zenoh_backend.h"
 #include "clock_align.h"
 #include <arpa/inet.h>
 #include <dds/dds.h>
@@ -15,7 +16,7 @@
 
 static dds_entity_t domain, writer, control_reader;
 static dds_entity_t participant, clock_reader, clock_writer;
-static bool using_fast, opened, adaptive, have_velocity;
+static bool using_fast, using_zenoh, opened, adaptive, have_velocity;
 static char *parent_frame, *child_frame;
 static double pose_floor[6], twist_floor[6], pose_extra[6], twist_extra[6];
 static double default_pose[6], default_twist[6];
@@ -59,6 +60,8 @@ int qn_wired_address(char *out, int capacity)
 
 void qn_close(void)
 {
+    if (using_zenoh)
+        zenoh_close();
     if (using_fast)
         fast_close();
     if (domain > 0)
@@ -69,7 +72,7 @@ void qn_close(void)
     free(parent_frame);
     free(child_frame);
     parent_frame = child_frame = NULL;
-    opened = using_fast = false;
+    opened = using_fast = using_zenoh = false;
     have_previous = false;
 }
 
@@ -89,24 +92,57 @@ int qn_set_model(int enabled, const double *pose, const double *twist)
 
 void qn_restore_model(void) { qn_set_model(default_adaptive, default_pose, default_twist); }
 
-int qn_open(int domain_id, const char *address, const char *topic, const char *peer, int reliable,
-            int fast, int adaptive_mode, const double *pose_variance, const double *twist_variance)
+static int prepare(int domain_id, const char *address, const char *topic, const char *peer,
+                   int adaptive_mode, const double *pose_variance, const double *twist_variance)
 {
     struct in_addr ip;
-    char config[512], topic_name[256], control_name[256];
-    if (opened || domain_id < 0 || domain_id > 232 || inet_pton(AF_INET, address, &ip) != 1 ||
+    if (opened || !address || !topic || !peer || !pose_variance || !twist_variance ||
+        domain_id < 0 || domain_id > 232 || inet_pton(AF_INET, address, &ip) != 1 ||
         (peer[0] && inet_pton(AF_INET, peer, &ip) != 1) || topic[0] != '/' ||
-        snprintf(topic_name, sizeof(topic_name), "rt%s", topic) >= (int)sizeof(topic_name) ||
-        snprintf(control_name, sizeof(control_name), "%s%s", topic_name,
-                 strlen(topic) <= 235 ? "/covariance_config" : "/c") >= (int)sizeof(control_name) ||
+        strlen(topic) > 250 ||
         qn_set_model(adaptive_mode, pose_variance, twist_variance) < 0)
         return DDS_RETCODE_BAD_PARAMETER;
     default_adaptive = adaptive_mode;
     memcpy(default_pose, pose_variance, sizeof(default_pose));
     memcpy(default_twist, twist_variance, sizeof(default_twist));
     memset(&msg, 0, sizeof(msg));
+    return 0;
+}
+
+int qn_open_zenoh(int domain_id, const char *address, const char *topic, const char *ns,
+                  const char *router, int port, int udp, int reliable, int humble, int adaptive_mode,
+                  const double *pose_variance, const double *twist_variance)
+{
+    if (!ns || !router || !*router || port < 1 || port > 65535 ||
+        prepare(domain_id, address, topic, router, adaptive_mode, pose_variance, twist_variance) < 0)
+        return DDS_RETCODE_BAD_PARAMETER;
+    int result = zenoh_open(domain_id, address, topic, ns, router, port, udp, reliable, humble);
+    if (!result)
+        opened = using_zenoh = true;
+    return result;
+}
+
+int qn_open(int domain_id, const char *address, const char *topic, const char *peer, int reliable,
+            int fast, int adaptive_mode, const double *pose_variance, const double *twist_variance)
+{
+    // Preserve the original UDP ABI for older Unity scenes and external test tools.
+    return qn_open_dds(domain_id, address, topic, peer, reliable, fast, 0, adaptive_mode,
+                       pose_variance, twist_variance);
+}
+
+int qn_open_dds(int domain_id, const char *address, const char *topic, const char *peer, int reliable,
+                int fast, int tcp_port, int adaptive_mode, const double *pose_variance,
+                const double *twist_variance)
+{
+    char config[512], topic_name[256], control_name[256];
+    if (tcp_port < 0 || tcp_port > 65535 || (tcp_port && (!fast || (peer && *peer))) ||
+        prepare(domain_id, address, topic, peer, adaptive_mode, pose_variance, twist_variance) < 0 ||
+        snprintf(topic_name, sizeof(topic_name), "rt%s", topic) >= (int)sizeof(topic_name) ||
+        snprintf(control_name, sizeof(control_name), "%s%s", topic_name,
+                 strlen(topic) <= 235 ? "/covariance_config" : "/c") >= (int)sizeof(control_name))
+        return DDS_RETCODE_BAD_PARAMETER;
     if (fast) {
-        int result = fast_open(domain_id, address, topic_name, control_name, peer, reliable);
+        int result = fast_open(domain_id, address, topic_name, control_name, peer, reliable, tcp_port);
         if (!result)
             opened = using_fast = true;
         return result;
@@ -163,6 +199,8 @@ int qn_take_control(char *out, int capacity)
 {
     if (!opened || capacity < 1)
         return 0;
+    if (using_zenoh)
+        return zenoh_take_control(out, capacity);
     return using_fast ? fast_take_control(out, capacity) : take_string(control_reader, out, capacity);
 }
 
@@ -182,6 +220,8 @@ int qn_clock_endpoints(const char *topic)
     int short_name = strlen(topic) > 235;
     snprintf(q, sizeof(q), "rt%s%s", topic, short_name ? "/q" : "/clock_request");
     snprintf(r, sizeof(r), "rt%s%s", topic, short_name ? "/r" : "/clock_reply");
+    if (using_zenoh)
+        return zenoh_clock_open(q + 2, r + 2);
     if (using_fast)
         return fast_clock_open(q, r);
     dds_entity_t qt = dds_create_topic(participant, &std_msgs_msg_dds__String__desc, q, NULL, NULL);
@@ -201,7 +241,9 @@ int qn_clock_endpoints(const char *topic)
 
 void qn_clock_send(const char *text)
 {
-    if (using_fast) {
+    if (using_zenoh) {
+        zenoh_clock_send(text);
+    } else if (using_fast) {
         fast_clock_send(text);
     } else {
         std_msgs_msg_dds__String_ sample = {(char *)text};
@@ -211,6 +253,8 @@ void qn_clock_send(const char *text)
 
 int qn_readers(void)
 {
+    if (using_zenoh)
+        return zenoh_readers();
     if (using_fast)
         return fast_readers();
     dds_publication_matched_status_t s;
@@ -220,7 +264,7 @@ int qn_readers(void)
 
 int qn_segment(const char *parent, const char *child)
 {
-    if (!opened || !*parent || !*child)
+    if (!opened || !parent || !child || !*parent || !*child)
         return DDS_RETCODE_BAD_PARAMETER;
     char *next_parent = strdup(parent), *next_child = strdup(child);
     if (!next_parent || !next_child) {
@@ -312,8 +356,10 @@ int qn_write(const pose_sample *s)
         msg.pose.covariance[i * 7] = pose_floor[i] + pose_extra[i];
         msg.twist.covariance[i * 7] = velocity_valid ? twist_floor[i] + twist_extra[i] : 1e6;
     }
-    // Even if DDS drops a sample, the next residual uses the last observed pose.
+    // Even if a transport drops a sample, the next residual uses the last observed pose.
     previous = *s;
     have_previous = true;
+    if (using_zenoh)
+        return zenoh_write(&msg);
     return using_fast ? fast_write(&msg) : dds_write(writer, &msg);
 }
