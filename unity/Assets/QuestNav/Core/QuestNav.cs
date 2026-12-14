@@ -80,6 +80,7 @@ namespace QuestNav.Core
         private bool rosMode;
         private double nextRosDisplay;
         private OVRDisplay rosDisplay;
+        private readonly DisplayRefreshRate rosRefresh = new();
 
         /// <summary>
         /// IP address text
@@ -269,11 +270,6 @@ namespace QuestNav.Core
                     rosMode = true;
                     versionText.text = Application.version;
                     tagalongUiTransform.Find("SettingsPanel")?.gameObject.SetActive(false);
-                    RunNonCritical("ROS display frequency", () =>
-                        OVRPlugin.systemDisplayFrequency = QuestNavConstants
-                            .Display
-                            .DISPLAY_FREQUENCY
-                    );
                     uiManager = new UIManager(
                         posXText,
                         posYText,
@@ -597,6 +593,28 @@ namespace QuestNav.Core
             );
         }
 
+        private void UpdateRosRefreshRate()
+        {
+            // Awake can run before xrBeginSession. Wait for input focus and check on the
+            // slow HUD tick, outside the pose callback and independent of network discovery.
+            double now = Time.realtimeSinceStartupAsDouble;
+            bool focused = rosDisplay != null && OVRManager.hasVrFocus && OVRManager.hasInputFocus;
+            if (!rosRefresh.ShouldCheck(now, focused, OVRManager.isPowerSavingActive))
+                return;
+
+            float current = rosDisplay.displayFrequency;
+            float? request = rosRefresh.Request(now, current, rosDisplay.displayFrequenciesAvailable);
+            if (request.HasValue)
+            {
+                Debug.Log($"[QuestNav] Display at {current} Hz, requesting {request.Value} Hz");
+                rosDisplay.displayFrequency = request.Value;
+            }
+            else if (current > 0)
+            {
+                Debug.Log($"[QuestNav] Active display rate {current} Hz");
+            }
+        }
+
         private void LateUpdate()
         {
             if (rosOdometry == null)
@@ -626,6 +644,7 @@ namespace QuestNav.Core
             if (now < nextRosDisplay)
                 return;
             nextRosDisplay = now + 1.0 / QuestNavConstants.Timing.SLOW_UPDATE_HZ;
+            RunNonCritical("ROS display frequency", UpdateRosRefreshRate);
             UpdateDeviceData();
             headsetStatusText.text = headsetStatus.Refresh(
                 now,
@@ -669,6 +688,11 @@ namespace QuestNav.Core
         /// </summary>
         private void OnApplicationFocus(bool hasFocus)
         {
+            if (rosMode)
+            {
+                rosRefresh.Reset();
+                return;
+            }
             if (!initialized)
                 return;
 
@@ -725,6 +749,7 @@ namespace QuestNav.Core
         {
             if (rosMode)
             {
+                rosRefresh.Reset();
                 if (isPaused)
                     rosOdometry?.Dispose();
                 return;

@@ -89,6 +89,32 @@ Relative `leftControllerTopic` and `rightControllerTopic` names follow
 `rosNamespace`. Absolute names stay absolute. Use distinct names for all
 three streams and match the host RViz remaps when overriding the defaults.
 
+### Display rate and pose rate
+
+QuestNav samples once per rendered frame. On Quest 3S the ROS publisher
+waits for the XR session to gain focus before requesting 120 Hz. It reads
+back the active rate on a later frame, tries at most three times per
+focused session and checks again on resume. It skips unsupported modes
+and pauses requests when the SDK reports power saving. This behavior is
+part of the APK and requires no host override after a reboot.
+
+If the HUD stays at 72 Hz, check **Settings → General → Power → Battery
+Saver** inside the headset. [Quest Battery Saver](https://developers.meta.com/vr/essentials/battery-saver-mode/)
+can limit a session to 72 Hz even when OpenXR accepts a 120 Hz request
+and Android reports battery saver off. Turn it off and return to QuestNav
+to allow 120 Hz. [Meta's runtime](https://developers.meta.com/vr/documentation/unity/unity-set-disp-freq/)
+can still lower the rate for thermal protection. Other apps choose their
+own rates.
+
+The HUD shows the local tracking rate. On the host, measure each topic
+while holding both controllers in view.
+
+```sh
+ros2 run questnav_odom measure_rate --seconds 10 --target 115
+ros2 run questnav_odom measure_rate --controller left --seconds 10 --target 115
+ros2 run questnav_odom measure_rate --controller right --seconds 10 --target 115
+```
+
 ### Middleware and transport
 
 Restart the app after changing the file. A blank `interfaceAddress` selects
