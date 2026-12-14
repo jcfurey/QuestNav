@@ -15,13 +15,18 @@ on the QuestNav scene controller before building.
 Use a USB-C Ethernet dongle on the robot network or configure a direct USB data
 cable as an NCM network interface. The app prefers USB NCM, then wired Ethernet,
 and checks for link changes once per second. On multi-interface hosts configure the RMW
-to use the wired address. As an example with Cyclone DDS, start RViz and ROS
-tools from a shell configured after bringing up the direct USB network:
+to use the wired address. For a cold USB link, the companion host command
+`ros2 run questnav_odom wake prepare-usb` verifies both NCM addresses before a
+participant binds to either one. Use the same subnet and headset serial as
+the host profile. After preparation, configure Cyclone DDS and start the profile
+and ROS tools in shells with the same environment.
 
 ```sh
 export ROS_DOMAIN_ID=0
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 export CYCLONEDDS_URI='<CycloneDDS><Domain><General><Interfaces><NetworkInterface address="192.168.218.1"/></Interfaces></General></Domain></CycloneDDS>'
+ros2 launch questnav_odom profile.launch.xml transport:=usb_native
+# In a second shell with the same exports
 ros2 topic hz /quest/odom --wall-time
 ```
 
@@ -151,7 +156,9 @@ names). The Unity pose callback reads Android `CLOCK_BOOTTIME`. The headset
 records incoming probes on the middleware listener thread, replies in LateUpdate,
 and applies the affine model to each sample
 locally. Enabled mode withholds poses until a valid model arrives and again
-after expiry. Leave this option disabled when using an older host package.
+at five seconds from the newest measurement used in the fit. The writer
+checks expiry when Unity processes the probe and when it stamps a pose.
+Leave this option disabled when using an older host package.
 
 ## Timestamps, frames and covariance
 
@@ -168,6 +175,13 @@ m² and rad² in parent-frame axes. Twist uses (m/s)² and (rad/s)² in child-fr
 axes. Off-diagonals are zero. Defaults retain the conservative variance floor
 of 1 on each axis. The first sample or a gap of at least 250 ms reports zero
 twist with variance 1e6 on each axis and clears the model history.
+
+Before recording a clock sample, the writer requires a finite nonnegative
+time representable in nanoseconds, increasing within a segment, and finite
+positions in Unity's float range. It normalizes quaternions with a norm
+strictly between 0.95 and 1.05 and rejects the rest. A rejected pose produces
+no message or clock trace entry. The next valid pose retains the segment's
+clock anchor and restarts with the configured pose floors and unknown twist.
 
 With `adaptiveCovariance: true`, the model compares successive velocities in
 world coordinates. The difference multiplied by the latest sample interval
@@ -230,6 +244,7 @@ RMW. Select an unused domain and configure loopback discovery for local tests.
 ```sh
 cmake -S native/ros2 -B /tmp/questnav-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DQUESTNAV_TEST_PUBLISHER=ON
 cmake --build /tmp/questnav-host
+ctest --test-dir /tmp/questnav-host --output-on-failure
 export ROS_DOMAIN_ID=89
 python3 native/ros2/test_interop.py /tmp/questnav-host/interop_publisher --vendor fastdds --peer 127.0.0.1
 ```

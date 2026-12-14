@@ -4,6 +4,7 @@
 #include "clock_align.h"
 #include <arpa/inet.h>
 #include <dds/dds.h>
+#include <float.h>
 #include <ifaddrs.h>
 #include <math.h>
 #include <net/if.h>
@@ -24,8 +25,8 @@ static int default_adaptive;
 static quat previous_velocity[2];
 static nav_msgs_msg_dds__Odometry_ msg;
 static pose_sample previous;
-static bool have_previous;
-static int64_t clock_offset;
+static bool have_previous, interrupted;
+static int64_t clock_offset, previous_ns;
 
 static quat conjugate(quat q) { return (quat){-q.x, -q.y, -q.z, q.w}; }
 
@@ -309,20 +310,50 @@ static void model_velocity(quat rotation, quat linear, quat angular, double dt)
     have_velocity = true;
 }
 
-int qn_write(const pose_sample *s)
+// Unity positions are floats. Bounding the native double inputs to the same
+// range also keeps squared velocity residuals finite at nanosecond intervals.
+static bool normalize_pose(const pose_sample *s, pose_sample *out)
+{
+    if (!s || !isfinite(s->seconds) || s->seconds < 0 || s->seconds >= (double)INT64_MAX / 1e9 ||
+        !(fabs(s->x) <= FLT_MAX && fabs(s->y) <= FLT_MAX && fabs(s->z) <= FLT_MAX))
+        return false;
+    const quat q = s->q;
+    const double norm2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    if (!(norm2 > .95 * .95 && norm2 < 1.05 * 1.05))
+        return false;
+    const double norm = sqrt(norm2);
+    *out = *s;
+    out->q = (quat){q.x / norm, q.y / norm, q.z / norm, q.w / norm};
+    return true;
+}
+
+int qn_write(const pose_sample *input)
 {
     if (!opened || !msg.header.frame_id)
         return DDS_RETCODE_PRECONDITION_NOT_MET;
-    const double dt = s->seconds - previous.seconds;
-    if (have_previous && dt <= 0)
+    // Reject before qn_clock_stamp records the sample. Keep the last good
+    // clock anchor, but never take a derivative across a rejected pose.
+    pose_sample normalized;
+    if (!normalize_pose(input, &normalized)) {
+        interrupted = true;
         return DDS_RETCODE_BAD_PARAMETER;
-    const int64_t sample_ns = llround(s->seconds * 1e9);
+    }
+    const int64_t sample_ns = llround(input->seconds * 1e9);
+    if (have_previous && sample_ns <= previous_ns) {
+        interrupted = true;
+        return DDS_RETCODE_BAD_PARAMETER;
+    }
+    const pose_sample *s = &normalized;
     int64_t stamp = qn_clock_stamp(sample_ns);
     if (stamp == 0)
         return 1;
     if (stamp < 0) {
         if (!have_previous)
             clock_offset = dds_time() - sample_ns;
+        if (clock_offset >= ((int64_t)INT32_MAX + 1) * DDS_NSECS_IN_SEC - sample_ns) {
+            interrupted = true;
+            return DDS_RETCODE_BAD_PARAMETER;
+        }
         stamp = clock_offset + sample_ns;
     }
     msg.header.stamp.sec = (int32_t)(stamp / DDS_NSECS_IN_SEC);
@@ -330,7 +361,8 @@ int qn_write(const pose_sample *s)
     msg.pose.pose.position = (geometry_msgs_msg_dds__Point_){s->x, s->y, s->z};
     msg.pose.pose.orientation =
         (geometry_msgs_msg_dds__Quaternion_){s->q.x, s->q.y, s->q.z, s->q.w};
-    const bool velocity_valid = have_previous && dt > 0 && dt < 0.25;
+    const double dt = (sample_ns - previous_ns) * 1e-9;
+    const bool velocity_valid = have_previous && !interrupted && dt < 0.25;
     memset(&msg.twist.twist, 0, sizeof(msg.twist.twist));
     if (velocity_valid) {
         quat delta = {s->x - previous.x, s->y - previous.y, s->z - previous.z, 0};
@@ -339,7 +371,7 @@ int qn_write(const pose_sample *s)
             (geometry_msgs_msg_dds__Vector3_){body.x / dt, body.y / dt, body.z / dt};
         quat r = multiply(conjugate(previous.q), s->q);
         double n = hypot(hypot(r.x, r.y), r.z);
-        double scale = n > 0 ? copysign(2 * atan2(n, fabs(r.w)) / (n * dt), r.w) : 0;
+        double scale = copysign(n > 1e-12 ? 2 * atan2(n, fabs(r.w)) / (n * dt) : 2 / dt, r.w);
         msg.twist.twist.angular =
             (geometry_msgs_msg_dds__Vector3_){r.x * scale, r.y * scale, r.z * scale};
         if (adaptive) {
@@ -358,6 +390,8 @@ int qn_write(const pose_sample *s)
     }
     // Even if a transport drops a sample, the next residual uses the last observed pose.
     previous = *s;
+    previous_ns = sample_ns;
+    interrupted = false;
     have_previous = true;
     if (using_zenoh)
         return zenoh_write(&msg);

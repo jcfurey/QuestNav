@@ -12,6 +12,25 @@ static void sleep_ms(int ms)
     nanosleep(&delay, NULL);
 }
 
+static int rejects_invalid(pose_sample s)
+{
+    pose_sample bad[] = {s, s, s, s, s, s, s, s, s, s};
+    bad[0].seconds = NAN;
+    bad[1].seconds = INFINITY;
+    bad[2].seconds = 1e12;
+    bad[3].seconds = -1;
+    bad[4].x = NAN;
+    bad[5].y = INFINITY;
+    bad[6].z = -INFINITY;
+    bad[7].q = (quat){0};
+    bad[8].q.x = NAN;
+    bad[9].q.w = 2;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i)
+        if (qn_write(&bad[i]) >= 0)
+            return 0;
+    return qn_write(NULL) < 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 6 && argc != 10) {
@@ -53,6 +72,14 @@ int main(int argc, char **argv)
         double angle = 1.5707963267948966 + t;
         double flip = (i % 2) ? -1 : 1;
         pose_sample s = {t, t * t, 0, 0, {0, 0, flip * sin(angle / 2), flip * cos(angle / 2)}};
+        // While adaptive covariance is active, reject malformed poses without
+        // consuming this timestamp. The next good pose must restart velocity.
+        if (i == 70 && !rejects_invalid(s))
+            goto done;
+        if (i == 80) {
+            s.q.z *= 1.02;
+            s.q.w *= 1.02;
+        }
         if (qn_poll_control() > 0)
             fixed = 1;
         if (i == 300 && qn_segment("quest_local_reset", "quest_link") < 0)

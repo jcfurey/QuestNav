@@ -40,7 +40,7 @@ int64_t now_ns(clockid_t clock = CLOCK_BOOTTIME)
 
 bool fresh(int64_t raw)
 {
-    return ref_raw > 0 && raw >= ref_raw && raw - ref_raw <= max_age;
+    return ref_raw > 0 && raw >= ref_raw && raw - ref_raw < max_age;
 }
 
 void invalidate()
@@ -110,7 +110,7 @@ void qn_clock_tick()
             auto raw = model.at("raw").get<int64_t>();
             auto robot = model.at("robot").get<int64_t>();
             auto rate = model.at("skew").get<double>();
-            if (raw > 0 && raw <= t2 && t2 - raw <= max_age &&
+            if (raw > 0 && raw <= t2 && t2 - raw < max_age &&
                 robot > max_age && robot < INT32_MAX * second - max_age &&
                 std::isfinite(rate) && std::abs(rate) <= 0.001) {
                 ref_raw = raw;
@@ -121,8 +121,7 @@ void qn_clock_tick()
             }
         }
         json reply = {{"owner", owner}, {"session", session}, {"t1", t1}, {"t2", t2},
-                      {"headset_wall_ns", probe.wall}, {"applied", fresh(t2)}, {"sample_raw_ns", last_raw},
-                      {"sample_stamp_ns", last_stamp}};
+                      {"headset_wall_ns", probe.wall}};
         if (record_samples) {
             // Delta pairs keep the optional trace small. The first pair is absolute.
             auto trace = json::array();
@@ -136,7 +135,15 @@ void qn_clock_tick()
         }
         sample_count = dropped = 0;
         record_samples = q.value("record_samples", false);
-        reply["t3"] = now_ns();
+        // The Unity thread may have been paused since the reader recorded t2.
+        const int64_t t3 = now_ns();
+        const bool applied = fresh(t3);
+        if (!applied)
+            invalidate();
+        reply["applied"] = applied;
+        reply["sample_raw_ns"] = last_raw;
+        reply["sample_stamp_ns"] = last_stamp;
+        reply["t3"] = t3;
         qn_clock_send(reply.dump().c_str());
     } catch (const json::exception &) {
         // An incomplete or incompatible probe cannot update a clock fit.
@@ -147,7 +154,7 @@ int64_t qn_clock_stamp(int64_t raw)
 {
     if (session.empty())
         return -1;
-    if (!fresh(raw)) {
+    if (!fresh(raw) || !fresh(now_ns())) {
         invalidate();
         return 0;
     }

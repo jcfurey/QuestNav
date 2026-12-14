@@ -56,7 +56,7 @@ def run(args):
         if proc:
             assert proc.wait(timeout=3) == 0
         assert len(seen) > 310, f'only received {len(seen)} samples'
-        moving = fixed = reset = False
+        moving = fixed = reset = recovered = False
         for _, msg in seen:
             assert msg.child_frame_id == 'quest_link'
             t = math.sqrt(msg.pose.pose.position.x)
@@ -68,11 +68,16 @@ def run(args):
             assert all(pose[i] == twist[i] == 0 for i in range(36) if i % 7)
             if twist[0] == 1e6:
                 assert msg.twist.twist.linear.x == 0 and pose[0] == .01
+                if math.isclose(t, .70):
+                    assert list(twist[::7]) == [1e6] * 6
+                    assert list(pose[::7]) == [.01, .02, .03, .04, .05, .06]
+                    recovered = True
                 reset |= msg.header.frame_id == 'quest_local_reset'
             else:
+                assert not math.isclose(t, .70)
                 assert abs(msg.twist.twist.linear.y + (2*t-.01) * math.sin(angle)) < 1e-8
                 assert abs(msg.twist.twist.angular.z - 1) < 1e-8
-                if .4 < t < 1.4:
+                if .4 < t < 1.4 and not math.isclose(t, .71):
                     assert pose[0] > .01 and pose[7] == .02 and twist[7] > .2
                     moving = True
                 if pose[14] == .25:
@@ -80,6 +85,8 @@ def run(args):
                     assert list(twist[::7]) == [.1, .2, .3, .4, .5, .6]
                     fixed = True
         assert moving and fixed and reset, (moving, fixed, reset)
+        if args.publisher and not args.best_effort:
+            assert recovered, 'missing first pose after invalid input'
         gaps = [(b[0]-a[0])*1000 for a, b in zip(seen, seen[1:])]
         print(f'{len(seen)} samples, {1000/statistics.mean(gaps):.2f} Hz, '
               f'p95 gap {statistics.quantiles(gaps, n=100)[94]:.2f} ms, '
