@@ -13,6 +13,7 @@ using QuestNav.Utils;
 using QuestNav.WebServer;
 using TMPro;
 using UnityEngine;
+using UnityEngine.InputSystem;
 using UnityEngine.UI;
 
 namespace QuestNav.Core
@@ -571,7 +572,7 @@ namespace QuestNav.Core
             }
         }
 
-        // The rig can also update controller anchors before rendering. Send one eye pose per frame.
+        // The rig can also update controller anchors before rendering. Sample all poses once.
         private void OnRosAnchors(OVRCameraRig rig)
         {
             if (rosOdometry == null || lastRosFrame == Time.frameCount)
@@ -582,10 +583,18 @@ namespace QuestNav.Core
             if (hadTracking && !tracking)
                 trackingLostEvents++;
             hadTracking = tracking;
-            Transform eye = cameraRig.centerEyeAnchor;
+            Transform eye = rig.centerEyeAnchor;
             if (tracking)
                 headsetStatus.RecordTrackedFrame(Time.frameCount);
-            rosOdometry.Update(now, tracking, eye.position, eye.rotation);
+            bool grips = tracking && rosOdometry.TrackControllers && OVRManager.hasInputFocus;
+            rosOdometry.Update(
+                now,
+                tracking,
+                eye.position,
+                eye.rotation,
+                grips ? ControllerTracking.Grip(rig.trackingSpace, CommonUsages.LeftHand) : null,
+                grips ? ControllerTracking.Grip(rig.trackingSpace, CommonUsages.RightHand) : null
+            );
         }
 
         private void LateUpdate()
@@ -625,7 +634,7 @@ namespace QuestNav.Core
                 batteryPercent,
                 SystemInfo.batteryStatus == BatteryStatus.Charging
             );
-            conStateText.text = rosOdometry.Status;
+            conStateText.text = rosOdometry.Status + rosOdometry.GripStatus;
             ipAddressText.text = rosOdometry.Address ?? "—";
             Transform eye = cameraRig.centerEyeAnchor;
             if (hadTracking)

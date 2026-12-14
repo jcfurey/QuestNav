@@ -15,9 +15,9 @@
 
 #include "publisher.h"
 
-static dds_entity_t domain, writer, control_reader;
+static dds_entity_t domain, writer, control_reader, grip_writers[2];
 static dds_entity_t participant, clock_reader, clock_writer;
-static bool using_fast, using_zenoh, opened, adaptive, have_velocity;
+static bool using_fast, using_zenoh, opened, controllers_open, adaptive, have_velocity;
 static char *parent_frame, *child_frame;
 static double pose_floor[6], twist_floor[6], pose_extra[6], twist_extra[6];
 static double default_pose[6], default_twist[6];
@@ -70,10 +70,11 @@ void qn_close(void)
     qn_clock_close();
     participant = clock_reader = clock_writer = 0;
     domain = writer = control_reader = 0;
+    grip_writers[0] = grip_writers[1] = 0;
     free(parent_frame);
     free(child_frame);
     parent_frame = child_frame = NULL;
-    opened = using_fast = using_zenoh = false;
+    opened = controllers_open = using_fast = using_zenoh = false;
     have_previous = false;
 }
 
@@ -131,6 +132,16 @@ int qn_open(int domain_id, const char *address, const char *topic, const char *p
                        pose_variance, twist_variance);
 }
 
+static dds_qos_t *pose_qos(int reliable, const char *hash)
+{
+    dds_qos_t *qos = dds_create_qos();
+    dds_qset_history(qos, DDS_HISTORY_KEEP_LAST, 1);
+    dds_qset_reliability(qos, reliable ? DDS_RELIABILITY_RELIABLE : DDS_RELIABILITY_BEST_EFFORT,
+                         DDS_MSECS(1));
+    dds_qset_userdata(qos, hash, strlen(hash));
+    return qos;
+}
+
 int qn_open_dds(int domain_id, const char *address, const char *topic, const char *peer, int reliable,
                 int fast, int tcp_port, int adaptive_mode, const double *pose_variance,
                 const double *twist_variance)
@@ -159,11 +170,7 @@ int qn_open_dds(int domain_id, const char *address, const char *topic, const cha
     dds_entity_t p = participant = dds_create_participant(domain_id, NULL, NULL);
     dds_entity_t t =
         p < 0 ? p : dds_create_topic(p, &nav_msgs_msg_dds__Odometry__desc, topic_name, NULL, NULL);
-    dds_qos_t *qos = dds_create_qos();
-    dds_qset_history(qos, DDS_HISTORY_KEEP_LAST, 1);
-    dds_qset_reliability(qos, reliable ? DDS_RELIABILITY_RELIABLE : DDS_RELIABILITY_BEST_EFFORT,
-                         DDS_MSECS(1));
-    dds_qset_userdata(qos, QN_ODOM_HASH, sizeof(QN_ODOM_HASH) - 1);
+    dds_qos_t *qos = pose_qos(reliable, QN_ODOM_HASH);
     writer = t < 0 ? t : dds_create_writer(p, t, qos, NULL);
     dds_entity_t control =
         writer < 0 ? writer
@@ -180,6 +187,43 @@ int qn_open_dds(int domain_id, const char *address, const char *topic, const cha
     }
     opened = true;
     return 0;
+}
+
+static int dds_controllers_open(const char *left, const char *right, int reliable)
+{
+    char names[2][256];
+    snprintf(names[0], sizeof(names[0]), "rt%s", left);
+    snprintf(names[1], sizeof(names[1]), "rt%s", right);
+    if (using_fast)
+        return fast_controllers_open(names[0], names[1], reliable);
+
+    int result = 0;
+    dds_qos_t *qos = pose_qos(reliable, QN_POSE_HASH);
+    for (int hand = 0; hand < 2; ++hand) {
+        dds_entity_t t = dds_create_topic(participant, &geometry_msgs_msg_dds__PoseStamped__desc,
+                                          names[hand], NULL, NULL);
+        grip_writers[hand] = t < 0 ? t : dds_create_writer(participant, t, qos, NULL);
+        if (grip_writers[hand] < 0) {
+            result = grip_writers[hand];
+            break;
+        }
+    }
+    dds_delete_qos(qos);
+    return result;
+}
+
+int qn_controllers_open(const char *left, const char *right, int reliable)
+{
+    if (!opened || controllers_open)
+        return DDS_RETCODE_PRECONDITION_NOT_MET;
+    if (!left || !right || left[0] != '/' || right[0] != '/' || !left[1] || !right[1] ||
+        strlen(left) > 250 || strlen(right) > 250 || !strcmp(left, right))
+        return DDS_RETCODE_BAD_PARAMETER;
+
+    int result = using_zenoh ? zenoh_controllers_open(left, right, reliable)
+                             : dds_controllers_open(left, right, reliable);
+    controllers_open = result == 0;
+    return result;
 }
 
 static int take_string(dds_entity_t reader, char *out, int capacity)
@@ -327,6 +371,11 @@ static bool normalize_pose(const pose_sample *s, pose_sample *out)
     return true;
 }
 
+static geometry_msgs_msg_dds__Pose_ ros_pose(const pose_sample *s)
+{
+    return (geometry_msgs_msg_dds__Pose_){{s->x, s->y, s->z}, {s->q.x, s->q.y, s->q.z, s->q.w}};
+}
+
 int qn_write(const pose_sample *input)
 {
     if (!opened || !msg.header.frame_id)
@@ -358,9 +407,7 @@ int qn_write(const pose_sample *input)
     }
     msg.header.stamp.sec = (int32_t)(stamp / DDS_NSECS_IN_SEC);
     msg.header.stamp.nanosec = (uint32_t)(stamp % DDS_NSECS_IN_SEC);
-    msg.pose.pose.position = (geometry_msgs_msg_dds__Point_){s->x, s->y, s->z};
-    msg.pose.pose.orientation =
-        (geometry_msgs_msg_dds__Quaternion_){s->q.x, s->q.y, s->q.z, s->q.w};
+    msg.pose.pose = ros_pose(s);
     const double dt = (sample_ns - previous_ns) * 1e-9;
     const bool velocity_valid = have_previous && !interrupted && dt < 0.25;
     memset(&msg.twist.twist, 0, sizeof(msg.twist.twist));
@@ -396,4 +443,28 @@ int qn_write(const pose_sample *input)
     if (using_zenoh)
         return zenoh_write(&msg);
     return using_fast ? fast_write(&msg) : dds_write(writer, &msg);
+}
+
+int qn_write_frame(const pose_sample *head, const pose_sample *left, const pose_sample *right,
+                   int *published)
+{
+    if (published)
+        *published = 0;
+    // Only the headset advances the segment clock, trace and velocity model.
+    int result = qn_write(head);
+    if (result || !controllers_open)
+        return result;
+    const pose_sample *grips[] = {left, right};
+    for (int hand = 0; hand < 2; ++hand) {
+        pose_sample pose;
+        if (!normalize_pose(grips[hand], &pose) || pose.seconds != head->seconds)
+            continue;
+        geometry_msgs_msg_dds__PoseStamped_ grip = {msg.header, ros_pose(&pose)};
+        int sent = using_zenoh ? zenoh_write_controller(hand, &grip)
+                   : using_fast ? fast_write_controller(hand, &grip)
+                                : dds_write(grip_writers[hand], &grip);
+        if (!sent && published)
+            *published |= 1 << hand;
+    }
+    return 0;
 }

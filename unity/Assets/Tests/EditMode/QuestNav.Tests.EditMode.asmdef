@@ -3,6 +3,9 @@
     "rootNamespace": "QuestNav.Tests",
     "references": [
         "QuestNav",
+        "Unity.InputSystem",
+        "Unity.InputSystem.TestFramework",
+        "Unity.XR.OpenXR",
         "UnityEngine.TestRunner",
         "UnityEditor.TestRunner"
     ],

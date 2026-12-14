@@ -1,7 +1,8 @@
 # QuestNav ROS 2 on the headset
 
-The Android scene starts one native ROS 2 writer on `/quest/odom` in domain 0.
-The type is `nav_msgs/msg/Odometry`. Unity publishes the first center-eye anchor update per rendered frame while
+The Android scene publishes headset odometry (`nav_msgs/msg/Odometry`) on
+`/quest/odom` and [controller poses](#handheld-controllers) in domain 0.
+Unity samples the first center-eye anchor update per rendered frame while
 position tracking is valid. Network discovery, control polling and the HUD run
 after the pose callback. Frame names cross the native boundary once per segment. The Android ROS mode uses local
 VIO and runs independently of NT4, AprilTag alignment, and the FRC web server.
@@ -30,7 +31,7 @@ ros2 launch questnav_odom profile.launch.xml transport:=usb_native
 ros2 topic hz /quest/odom --wall-time
 ```
 
-The writer defaults to reliable QoS with volatile durability and depth one.
+The pose writers default to reliable QoS with volatile durability and depth one.
 DDS writers set a 1 ms maximum blocking time. RViz can use reliable or best-effort subscriptions.
 For best-effort-only delivery set `reliable` to false and select **Best Effort**
 on each subscriber. Domain, topic, child frame, interface and variances can be
@@ -41,6 +42,9 @@ configured in the app's external files directory. For example, save this as
 {
   "domainId": 0,
   "topic": "/quest/odom",
+  "trackControllers": true,
+  "leftControllerTopic": "quest/left_controller/pose",
+  "rightControllerTopic": "quest/right_controller/pose",
   "childFrame": "quest_link",
   "interfaceAddress": "",
   "middleware": "cyclone",
@@ -56,6 +60,34 @@ configured in the app's external files directory. For example, save this as
 ```sh
 adb -d push ros2.json /sdcard/Android/data/gg.QuestNav.QuestNav/files/ros2.json
 ```
+
+### Handheld controllers
+
+Quest 3S Touch Plus controllers publish `geometry_msgs/msg/PoseStamped` on
+`/quest/left_controller/pose` and `/quest/right_controller/pose` by default.
+Each pose describes the [OpenXR grip](https://docs.unity3d.com/Packages/com.unity.xr.openxr@1.16/manual/features/oculustouchcontrollerprofile.html)
+in the same tracking space as the center eye. Positions use metres with
+X forward, Y left and Z up. Orientations are unit quaternions. Each grip
+copies the headset header, including any clock correction and the current
+`quest_local_<id>` frame. Match both fields to compare poses from one frame.
+
+With the app focused, wake the controllers and check each stream.
+
+```sh
+ros2 topic echo /quest/left_controller/pose --qos-reliability best_effort --once
+ros2 topic echo /quest/right_controller/pose --qos-reliability best_effort --once
+```
+
+Each controller needs both position and rotation tracking. An unavailable
+grip stops publishing independently until tracking returns. Bare hands
+are excluded. Loss of headset tracking suspends all three streams. The HUD
+shows which grips the last local write included. The reader count still
+refers to headset odometry. Check for fresh messages at the subscriber.
+
+Set `trackControllers` to `false` to disable both grip writers.
+Relative `leftControllerTopic` and `rightControllerTopic` names follow
+`rosNamespace`. Absolute names stay absolute. Use distinct names for all
+three streams and match the host RViz remaps when overriding the defaults.
 
 ### Middleware and transport
 
@@ -130,7 +162,7 @@ ZENOH_CONFIG_OVERRIDE='listen/endpoints=["tcp/127.0.0.1:7447","tcp/192.168.218.1
   ros2 run rmw_zenoh_cpp rmw_zenohd
 ```
 
-The `reliable` boolean controls the advertised odometry QoS independently
+The `reliable` boolean controls the advertised pose QoS independently
 of the wire protocol. Choose TCP for reliable Zenoh delivery. The [RMW
 reliability policy](https://github.com/ros2/rmw_zenoh/blob/lyrical/docs/design.md#quality-of-service)
 cannot retransmit over a UDP-only link. Best effort over TCP keeps TCP's
@@ -274,7 +306,10 @@ Use the robot address for the Zenoh peer and an empty peer for Fast DDS TCP.
 An isolated domain lets the production scene keep publishing during the test. The
 subscriber checks pose and body twist, retained configuration at startup,
 adaptive residuals, a live fixed override, alternating quaternion signs
-and tracking segment resets.
+and tracking segment resets. It also checks the two grip topics
+`/questnav_test/left_controller/pose` and `/questnav_test/right_controller/pose`
+for matching headers, independent dropouts, invalid samples and recovery.
+These two test topics stay fixed when overriding `--topic` for odometry.
 
 On 10 December 2026 the earlier DDS-only ARM64 library passed this test on a Quest
 3S over USB NCM with all twelve combinations of DDS writer, host DDS RMW and

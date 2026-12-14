@@ -23,6 +23,12 @@ int qn_segment(const char *parent, const char *child);
 int qn_set_model(int adaptive, const double *pose, const double *twist);
 int qn_take_control(char *out, int capacity);
 int qn_write(const pose_sample *sample);
+// Open both grip writers once per connection, before the first frame.
+int qn_controllers_open(const char *left_topic, const char *right_topic, int reliable);
+// Return the headset write result. A NULL or untracked grip is skipped.
+// published receives the successfully written grip mask (left 1, right 2).
+int qn_write_frame(const pose_sample *head, const pose_sample *left, const pose_sample *right,
+                   int *published);
 int qn_readers(void);
 // Optional robot-time mode uses CLOCK_BOOTTIME at pose acquisition and for both probe stamps.
 int qn_clock_open(const char *topic, const char *session);

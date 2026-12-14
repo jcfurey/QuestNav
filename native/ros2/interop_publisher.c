@@ -55,6 +55,11 @@ int main(int argc, char **argv)
         return 3;
     int status = 4;
     int ready = 0;
+    const char *left_topic = "/questnav_test/left_controller/pose";
+    const char *right_topic = "/questnav_test/right_controller/pose";
+    if (qn_controllers_open(left_topic, left_topic, reliable) >= 0 ||
+        qn_controllers_open(left_topic, right_topic, reliable) != 0)
+        goto done;
     for (int i = 0; i < 1000 && !(ready && qn_readers()); i++) {
         if (qn_poll_control() > 0)
             ready = 1;
@@ -84,7 +89,20 @@ int main(int argc, char **argv)
             fixed = 1;
         if (i == 300 && qn_segment("quest_local_reset", "quest_link") < 0)
             goto done;
-        if (qn_write(&s) < 0)
+        pose_sample left = {t, t, .25, .5, {0, 0, 0, 1.02}};
+        pose_sample right = {t, t, -.25, .5, {.5, -.5, .5, -.5}};
+        // Missing, invalid and stale grips all suppress only the affected hand.
+        if (i == 100)
+            left.q = (quat){0};
+        if (i == 101)
+            right.x = NAN;
+        if (i == 102)
+            left.seconds -= .01;
+        int mask = 0, has_left = i < 40 || i >= 60, has_right = i < 160 || i >= 180;
+        int expected = (has_left && i != 100 && i != 102 ? 1 : 0) |
+                       (has_right && i != 101 ? 2 : 0);
+        if (qn_write_frame(&s, has_left ? &left : NULL, has_right ? &right : NULL, &mask) != 0 ||
+            mask != expected)
             goto done;
         sleep_ms(10);
     }

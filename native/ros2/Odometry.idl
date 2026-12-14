@@ -10,6 +10,7 @@ module geometry_msgs { module msg { module dds_ {
   @final struct Vector3_ { double x; double y; double z; };
   @final struct Quaternion_ { double x; double y; double z; double w; };
   @final struct Pose_ { Point_ position; Quaternion_ orientation; };
+  @final struct PoseStamped_ { std_msgs::msg::dds_::Header_ header; Pose_ pose; };
   @final struct Twist_ { Vector3_ linear; Vector3_ angular; };
   @final struct PoseWithCovariance_ { Pose_ pose; double covariance[36]; };
   @final struct TwistWithCovariance_ { Twist_ twist; double covariance[36]; };

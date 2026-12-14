@@ -15,7 +15,7 @@
 
 ---
 
-The `cam_wip` Android build publishes headset visual-inertial odometry directly to ROS 2 over USB networking or wired Ethernet. One APK supports Cyclone DDS, Fast DDS and Zenoh. Choose TCP or UDP where supported and reliable or best-effort odometry in `ros2.json`. [ROS 2 setup and configuration](native/ros2/README.md)
+The `cam_wip` Android build publishes headset visual-inertial odometry and [left and right controller poses](native/ros2/README.md#handheld-controllers) directly to ROS 2 over USB networking or wired Ethernet. One APK supports Cyclone DDS, Fast DDS and Zenoh. Choose TCP or UDP where supported and reliable or best-effort delivery in `ros2.json`. [ROS 2 setup and configuration](native/ros2/README.md)
 
 The upstream FRC application streams Meta Quest headset pose data to an FRC robot over NetworkTables 4 (NT4). The Quest's Visual-Inertial Odometry (VIO) system provides stable, high-frequency position tracking that works in any environment.
 

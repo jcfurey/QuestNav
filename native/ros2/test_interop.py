@@ -9,6 +9,7 @@ import subprocess
 import time
 
 import rclpy
+from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Odometry
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import String
@@ -36,8 +37,12 @@ def run(args):
             switched = True
 
     reliability = ReliabilityPolicy.BEST_EFFORT if args.best_effort else ReliabilityPolicy.RELIABLE
-    node.create_subscription(Odometry, args.topic, receive,
-                             QoSProfile(depth=20, reliability=reliability))
+    sensor_qos = QoSProfile(depth=20, reliability=reliability)
+    node.create_subscription(Odometry, args.topic, receive, sensor_qos)
+    grips = {'left': [], 'right': []}
+    for hand, messages in grips.items():
+        node.create_subscription(PoseStamped, f'/questnav_test/{hand}_controller/pose',
+                                 messages.append, sensor_qos)
     proc = None
     try:
         if args.publisher:
@@ -49,7 +54,10 @@ def run(args):
         deadline = time.monotonic() + 22
         while time.monotonic() < deadline:
             rclpy.spin_once(node, timeout_sec=.05)
-            if seen and seen[-1][1].pose.pose.position.x >= 12.24:
+            if (seen and seen[-1][1].pose.pose.position.x >= 12.24
+                    and all(items and items[-1].pose.position.x >= 3.5 for items in grips.values())):
+                break
+            if seen and time.monotonic() - seen[-1][0] > 1:
                 break
             if proc and proc.poll() not in (None, 0):
                 raise RuntimeError(f'publisher exited {proc.returncode}')
@@ -87,8 +95,27 @@ def run(args):
         assert moving and fixed and reset, (moving, fixed, reset)
         if args.publisher and not args.best_effort:
             assert recovered, 'missing first pose after invalid input'
+        headers = {round(100 * math.sqrt(m.pose.pose.position.x)): m.header for _, m in seen}
+        for hand, messages in grips.items():
+            left = hand == 'left'
+            missing = set(range(40, 60)) | {100, 102} if left else set(range(160, 180)) | {101}
+            assert len(messages) > 285, (hand, len(messages))
+            indices = []
+            for m in messages:
+                p, q = m.pose.position, m.pose.orientation
+                index = round(100 * p.x)
+                indices.append(index)
+                assert index not in missing
+                assert (p.y, p.z) == (.25 if left else -.25, .5)
+                assert (q.x, q.y, q.z, q.w) == ((0, 0, 0, 1) if left else (.5, -.5, .5, -.5))
+                if index in headers:
+                    assert m.header == headers[index], (hand, index)
+            assert indices == sorted(set(indices))
+            assert indices[0] < min(missing) and indices[-1] > 300
+            assert messages[-1].header.frame_id == 'quest_local_reset'
         gaps = [(b[0]-a[0])*1000 for a, b in zip(seen, seen[1:])]
-        print(f'{len(seen)} samples, {1000/statistics.mean(gaps):.2f} Hz, '
+        print(f'{len(seen)} samples, {len(grips["left"])} left and {len(grips["right"])} right, '
+              f'{1000/statistics.mean(gaps):.2f} Hz, '
               f'p95 gap {statistics.quantiles(gaps, n=100)[94]:.2f} ms, '
               'adaptive, live fixed override and segment reset passed', flush=True)
     finally:

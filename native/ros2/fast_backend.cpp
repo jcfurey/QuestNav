@@ -25,14 +25,22 @@ namespace rtps = eprosima::fastdds::rtps;
 using eprosima::fastcdr::Cdr;
 using eprosima::fastcdr::FastBuffer;
 using Odom = nav_msgs_msg_dds__Odometry_;
+using PoseStamped = geometry_msgs_msg_dds__PoseStamped_;
 
 class WireType : public TopicDataType
 {
   public:
-    explicit WireType(bool control) : control_(control)
+    enum Kind { Odometry, Grip, Text };
+
+    explicit WireType(Kind kind) : kind_(kind)
     {
-        set_name(control ? "std_msgs::msg::dds_::String_" : "nav_msgs::msg::dds_::Odometry_");
-        max_serialized_type_size = control ? 16384 : 1280;
+        if (kind == Text)
+            set_name(std_msgs_msg_dds__String__desc.m_typename);
+        else if (kind == Grip)
+            set_name(geometry_msgs_msg_dds__PoseStamped__desc.m_typename);
+        else
+            set_name(nav_msgs_msg_dds__Odometry__desc.m_typename);
+        max_serialized_type_size = kind == Text ? 16384 : 1280;
     }
     bool serialize(const void *const data, rtps::SerializedPayload_t &payload,
                    DataRepresentationId_t representation) override
@@ -43,8 +51,10 @@ class WireType : public TopicDataType
             FastBuffer buffer(reinterpret_cast<char *>(payload.data), payload.max_size);
             Cdr cdr(buffer, Cdr::LITTLE_ENDIANNESS, eprosima::fastcdr::CdrVersion::XCDRv1);
             cdr.serialize_encapsulation();
-            if (control_) {
+            if (kind_ == Text) {
                 cdr << *static_cast<const std::string *>(data);
+            } else if (kind_ == Grip) {
+                write_pose_stamped(cdr, *static_cast<const PoseStamped *>(data));
             } else {
                 write_odometry(cdr, *static_cast<const Odom *>(data));
             }
@@ -57,8 +67,13 @@ class WireType : public TopicDataType
     }
     uint32_t calculate_serialized_size(const void *const data, DataRepresentationId_t) override
     {
-        if (control_)
+        if (kind_ == Text)
             return 8 + static_cast<uint32_t>(static_cast<const std::string *>(data)->size()) + 1;
+        if (kind_ == Grip) {
+            const auto &m = *static_cast<const PoseStamped *>(data);
+            size_t end_parent = 12 + std::strlen(m.header.frame_id) + 1;
+            return static_cast<uint32_t>(4 + ((end_parent + 7) & ~size_t(7)) + 7 * 8);
+        }
         const auto &m = *static_cast<const Odom *>(data);
         size_t end_parent = 12 + std::strlen(m.header.frame_id) + 1;
         size_t end_child = ((end_parent + 3) & ~size_t(3)) + 4 + std::strlen(m.child_frame_id) + 1;
@@ -66,7 +81,7 @@ class WireType : public TopicDataType
     }
     bool deserialize(rtps::SerializedPayload_t &payload, void *data) override
     {
-        if (!control_ || payload.length > 4096)
+        if (kind_ != Text || payload.length > 4096)
             return false;
         try {
             FastBuffer buffer(reinterpret_cast<char *>(payload.data), payload.length);
@@ -80,12 +95,18 @@ class WireType : public TopicDataType
     }
     void *create_data() override
     {
-        return control_ ? static_cast<void *>(new std::string()) : static_cast<void *>(new Odom{});
+        if (kind_ == Text)
+            return new std::string();
+        if (kind_ == Grip)
+            return new PoseStamped{};
+        return new Odom{};
     }
     void delete_data(void *data) override
     {
-        if (control_)
+        if (kind_ == Text)
             delete static_cast<std::string *>(data);
+        else if (kind_ == Grip)
+            delete static_cast<PoseStamped *>(data);
         else
             delete static_cast<Odom *>(data);
     }
@@ -96,11 +117,11 @@ class WireType : public TopicDataType
     bool compute_key(const void *const, rtps::InstanceHandle_t &, bool) override { return false; }
 
   private:
-    bool control_;
+    Kind kind_;
 };
 
 DomainParticipant *participant;
-DataWriter *writer;
+DataWriter *writer, *grip_writers[2];
 DataReader *reader, *clock_reader;
 DataWriter *clock_writer;
 Publisher *publisher;
@@ -142,7 +163,7 @@ try
     participant = DomainParticipantFactory::get_instance()->create_participant(domain, pq);
     if (!participant)
         return -1;
-    TypeSupport odom(new WireType(false)), config(new WireType(true));
+    TypeSupport odom(new WireType(WireType::Odometry)), config(new WireType(WireType::Text));
     odom.register_type(participant);
     config.register_type(participant);
     auto *t = participant->create_topic(topic, odom.get_type_name(), TOPIC_QOS_DEFAULT);
@@ -181,6 +202,7 @@ void fast_close()
     }
     participant = nullptr;
     writer = nullptr;
+    grip_writers[0] = grip_writers[1] = nullptr;
     reader = clock_reader = nullptr;
     clock_writer = nullptr;
     publisher = nullptr;
@@ -194,6 +216,32 @@ int fast_readers()
 }
 
 int fast_write(const Odom *message) { return writer->write(message) == RETCODE_OK ? 0 : -1; }
+
+int fast_controllers_open(const char *left, const char *right, int reliable)
+try {
+    TypeSupport pose(new WireType(WireType::Grip));
+    if (pose.register_type(participant) != RETCODE_OK)
+        return -1;
+    DataWriterQos qos = writer->get_qos();
+    qos.reliability().kind = reliable ? RELIABLE_RELIABILITY_QOS : BEST_EFFORT_RELIABILITY_QOS;
+    constexpr char hash[] = QN_POSE_HASH;
+    qos.user_data().assign(hash, hash + sizeof(hash) - 1);
+    for (int hand = 0; hand < 2; ++hand) {
+        auto *t = participant->create_topic(hand ? right : left, pose.get_type_name(),
+                                            TOPIC_QOS_DEFAULT);
+        grip_writers[hand] = t ? publisher->create_datawriter(t, qos) : nullptr;
+        if (!grip_writers[hand])
+            return -1;
+    }
+    return 0;
+} catch (...) {
+    return -1;
+}
+
+int fast_write_controller(int hand, const PoseStamped *message)
+{
+    return grip_writers[hand]->write(message) == RETCODE_OK ? 0 : -1;
+}
 
 static int take_string(DataReader *source, char *output, int capacity)
 {

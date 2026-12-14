@@ -19,6 +19,9 @@ namespace QuestNav.Network
             public int domainId = 0;
             public string rosNamespace = "";
             public string topic = "quest/odom";
+            public bool trackControllers = true;
+            public string leftControllerTopic = "quest/left_controller/pose";
+            public string rightControllerTopic = "quest/right_controller/pose";
             public string childFrame = "";
             public bool alignClock = false;
             public string interfaceAddress = "";
@@ -37,10 +40,14 @@ namespace QuestNav.Network
 
             public static Settings Load()
             {
-                var settings = new Settings();
                 string path = Path.Combine(Application.persistentDataPath, "ros2.json");
-                if (File.Exists(path))
-                    JsonUtility.FromJsonOverwrite(File.ReadAllText(path), settings);
+                return Parse(File.Exists(path) ? File.ReadAllText(path) : "{}");
+            }
+
+            public static Settings Parse(string json)
+            {
+                var settings = new Settings();
+                JsonUtility.FromJsonOverwrite(json, settings);
                 if (string.IsNullOrEmpty(settings.middleware))
                     settings.middleware = settings.ddsVendor;
                 if (string.IsNullOrEmpty(settings.wireProtocol))
@@ -78,16 +85,29 @@ namespace QuestNav.Network
                     throw new ArgumentException("Invalid ROS namespace");
                 settings.rosNamespace = ns;
                 string prefix = ns.Length == 0 ? "" : ns + "/";
-                if (!string.IsNullOrEmpty(settings.topic) && !settings.topic.StartsWith("/"))
-                    settings.topic = "/" + prefix + settings.topic;
+                settings.topic = ResolveTopic(prefix, settings.topic);
+                if (settings.trackControllers)
+                {
+                    settings.leftControllerTopic = ResolveTopic(
+                        prefix,
+                        settings.leftControllerTopic
+                    );
+                    settings.rightControllerTopic = ResolveTopic(
+                        prefix,
+                        settings.rightControllerTopic
+                    );
+                    if (
+                        settings.leftControllerTopic == settings.rightControllerTopic
+                        || settings.leftControllerTopic == settings.topic
+                        || settings.rightControllerTopic == settings.topic
+                    )
+                        throw new ArgumentException("Headset and controller topics must be distinct");
+                }
                 if (string.IsNullOrEmpty(settings.childFrame))
                     settings.childFrame = prefix + "quest_link";
                 if (
                     settings.domainId < 0
                     || settings.domainId > 232
-                    || string.IsNullOrEmpty(settings.topic)
-                    || settings.topic.Length > 250
-                    || !Regex.IsMatch(settings.topic, @"^(/[A-Za-z_][A-Za-z_0-9]*)+$")
                     || string.IsNullOrWhiteSpace(settings.childFrame)
                     || (
                         !string.IsNullOrEmpty(settings.discoveryPeer)
@@ -105,11 +125,24 @@ namespace QuestNav.Network
                     )
                 )
                     throw new ArgumentException(
-                        "Invalid ROS domain, topic, child frame or IPv4 address"
+                        "Invalid ROS domain, child frame or IPv4 address"
                     );
                 ValidateVariance(settings.poseVariance);
                 ValidateVariance(settings.twistVariance);
                 return settings;
+            }
+
+            private static string ResolveTopic(string prefix, string name)
+            {
+                if (!string.IsNullOrEmpty(name) && !name.StartsWith("/"))
+                    name = "/" + prefix + name;
+                if (
+                    string.IsNullOrEmpty(name)
+                    || name.Length > 250
+                    || !Regex.IsMatch(name, @"^(/[A-Za-z_][A-Za-z_0-9]*)+\z")
+                )
+                    throw new ArgumentException($"Invalid ROS topic: {name}");
+                return name;
             }
 
             private static void ValidateVariance(double[] values)
@@ -136,6 +169,23 @@ namespace QuestNav.Network
                 qy,
                 qz,
                 qw;
+
+            // Unity right/up/forward to ROS forward/left/up, including handedness.
+            public Sample(double time, Vector3 position, Quaternion rotation)
+            {
+                seconds = time;
+                x = position.z;
+                y = -position.x;
+                z = position.y;
+                qx = -rotation.z;
+                qy = rotation.x;
+                qz = -rotation.y;
+                qw = rotation.w;
+            }
+
+            // An absent grip has a zero quaternion, rejected independently by the plugin.
+            public static Sample Grip(double time, Pose? grip) =>
+                grip.HasValue ? new Sample(time, grip.Value.position, grip.Value.rotation) : default;
         }
 
         private const string Library = "questnav_ros2";
@@ -174,7 +224,15 @@ namespace QuestNav.Network
         );
 
         [DllImport(Library)]
-        private static extern int qn_write(ref Sample sample);
+        private static extern int qn_controllers_open(string left, string right, int reliable);
+
+        [DllImport(Library)]
+        private static extern int qn_write_frame(
+            ref Sample head,
+            ref Sample left,
+            ref Sample right,
+            out int published
+        );
 
         [DllImport(Library)]
         private static extern int qn_segment(string parent, string child);
@@ -212,6 +270,18 @@ namespace QuestNav.Network
         private Task<int> opening;
         private string openingAddress;
         private bool Zenoh => settings.middleware == "zenoh";
+        private int publishedGrips;
+        public bool TrackControllers => settings.trackControllers;
+        public string GripStatus =>
+            !TrackControllers || Address == null
+                ? ""
+                : publishedGrips switch
+                {
+                    1 => "  |  Left grip",
+                    2 => "  |  Right grip",
+                    3 => "  |  Both grips",
+                    _ => "  |  No grips",
+                };
         public string Address { get; private set; }
         public string Status { get; private set; } = "Waiting for wired link";
 
@@ -220,7 +290,11 @@ namespace QuestNav.Network
             this.settings = settings;
         }
 
-        public void ResetSegment() => parentFrame = null;
+        public void ResetSegment()
+        {
+            parentFrame = null;
+            publishedGrips = 0;
+        }
 
         private int Open(string address)
         {
@@ -251,12 +325,18 @@ namespace QuestNav.Network
                     settings.poseVariance,
                     settings.twistVariance
                 );
+            if (result != 0)
+                return result;
+            if (TrackControllers)
+                result = qn_controllers_open(
+                    settings.leftControllerTopic,
+                    settings.rightControllerTopic,
+                    settings.reliable ? 1 : 0
+                );
             if (result == 0 && settings.alignClock)
-            {
                 result = qn_clock_open(settings.topic, Guid.NewGuid().ToString("N"));
-                if (result != 0)
-                    qn_close();
-            }
+            if (result != 0)
+                qn_close();
             return result;
         }
 
@@ -345,7 +425,14 @@ namespace QuestNav.Network
                 Debug.LogWarning("Ignored invalid ROS covariance configuration");
         }
 
-        public void Update(double now, bool tracking, Vector3 position, Quaternion rotation)
+        public void Update(
+            double now,
+            bool tracking,
+            Vector3 position,
+            Quaternion rotation,
+            Pose? left = null,
+            Pose? right = null
+        )
         {
             if (!tracking || Address == null || (settings.alignClock && qn_clock_ready() == 0))
             {
@@ -360,19 +447,10 @@ namespace QuestNav.Network
                 if (qn_segment(parentFrame, settings.childFrame) < 0)
                     throw new ArgumentException("Invalid ROS frame");
             }
-            // Unity right/up/forward to ROS forward/left/up, including handedness.
-            var sample = new Sample
-            {
-                seconds = now,
-                x = position.z,
-                y = -position.x,
-                z = position.y,
-                qx = -rotation.z,
-                qy = rotation.x,
-                qz = -rotation.y,
-                qw = rotation.w,
-            };
-            int result = qn_write(ref sample);
+            var head = new Sample(now, position, rotation);
+            var leftGrip = Sample.Grip(now, left);
+            var rightGrip = Sample.Grip(now, right);
+            int result = qn_write_frame(ref head, ref leftGrip, ref rightGrip, out publishedGrips);
             if (result == 1)
             {
                 ResetSegment();

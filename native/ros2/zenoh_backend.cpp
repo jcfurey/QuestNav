@@ -134,16 +134,18 @@ struct Writer {
 };
 
 struct Client {
+    enum Endpoint { Pose = 1, Control, Probe, Reply, LeftGrip, RightGrip, EndpointCount };
+
     std::atomic<bool> disconnected{false};
     std::mutex mutex;
     string pending;
     string domain, prefix, node;
     bool humble = false;
     Owner<z_owned_session_t> session;
-    Writer poses, replies;
+    Writer poses, replies, grips[2];
     Owner<ze_owned_advanced_subscriber_t> control;
     Owner<z_owned_subscriber_t> probes;
-    std::array<Owner<z_owned_liveliness_token_t>, 5> tokens;
+    std::array<Owner<z_owned_liveliness_token_t>, EndpointCount> tokens;
 
     ~Client()
     {
@@ -203,15 +205,24 @@ struct Client {
         }
     }
 
-    enum Endpoint { Pose = 1, Control, Probe, Reply };
-
     bool endpoint(Endpoint id, const string &topic, bool reliable)
     {
-        string type = id == Pose ? "nav_msgs::msg::dds_::Odometry_" : "std_msgs::msg::dds_::String_";
-        string hash = humble ? "TypeHashNotSupported" : (id == Pose ? QN_ODOM_RIHS : QN_STRING_RIHS);
-        string suffix = "/" + type + "/" + hash;
+        Writer *writer = nullptr;
+        const char *type = std_msgs_msg_dds__String__desc.m_typename;
+        const char *hash = QN_STRING_RIHS;
+        if (id == Pose) {
+            writer = &poses;
+            type = nav_msgs_msg_dds__Odometry__desc.m_typename;
+            hash = QN_ODOM_RIHS;
+        } else if (id == LeftGrip || id == RightGrip) {
+            writer = &grips[id - LeftGrip];
+            type = geometry_msgs_msg_dds__PoseStamped__desc.m_typename;
+            hash = QN_POSE_RIHS;
+        } else if (id == Reply) {
+            writer = &replies;
+        }
+        string suffix = string("/") + type + "/" + (humble ? "TypeHashNotSupported" : hash);
         string key = domain + topic + suffix;
-        auto *writer = id == Pose ? &poses : id == Reply ? &replies : nullptr;
         // rmw_zenoh rebuilds the token before hashing it. Elide default QoS fields
         // exactly as the RMW does, including reliable, volatile and keep-last.
         string qos = string(reliable ? ":" : "2:") + (id == Control ? "1" : "") + ":,1:,:,:,,";
@@ -329,6 +340,23 @@ try {
     if (client->disconnected.load())
         return -1;
     return client->poses.put([message](Cdr &cdr) { write_odometry(cdr, *message); });
+} catch (...) {
+    return -1;
+}
+
+int zenoh_controllers_open(const char *left, const char *right, int reliable)
+try {
+    return client->endpoint(Client::LeftGrip, left, reliable) &&
+                   client->endpoint(Client::RightGrip, right, reliable) ? 0 : -1;
+} catch (...) {
+    return -1;
+}
+
+int zenoh_write_controller(int hand, const geometry_msgs_msg_dds__PoseStamped_ *message)
+try {
+    if (client->disconnected.load())
+        return -1;
+    return client->grips[hand].put([message](Cdr &cdr) { write_pose_stamped(cdr, *message); });
 } catch (...) {
     return -1;
 }
