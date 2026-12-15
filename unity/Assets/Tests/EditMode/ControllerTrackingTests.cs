@@ -19,11 +19,81 @@ namespace QuestNav.Tests
                 "{\"rosNamespace\":\"/lab/rig\",\"rightControllerTopic\":\"/custom/right\"}"
             );
             Assert.IsTrue(settings.trackControllers);
+            Assert.IsTrue(settings.publishOdometry);
+            Assert.IsFalse(settings.reportTrackingState);
+            Assert.IsFalse(settings.publishHeadsetPose);
+            Assert.AreEqual("/lab/rig/quest/headset/pose", settings.headsetPoseTopic);
             Assert.AreEqual("/lab/rig/quest/odom", settings.topic);
             Assert.AreEqual("/lab/rig/quest/left_controller/pose", settings.leftControllerTopic);
             Assert.AreEqual("/custom/right", settings.rightControllerTopic);
             var disabled = RosOdometry.Settings.Parse("{\"trackControllers\":false}");
             Assert.IsFalse(disabled.trackControllers);
+        }
+
+        [Test]
+        public void DistinguishesLostGripsFromDisabledAndUnknownTracking()
+        {
+            var state = new RosOdometry.TrackingState(true, true, true, true, false, true);
+            Assert.AreEqual("tracked", state.headset);
+            Assert.AreEqual("tracked", state.left);
+            Assert.AreEqual("lost", state.right);
+            Assert.IsTrue(state.clock_ready);
+            state = new RosOdometry.TrackingState(true, false, false, false, false, false);
+            Assert.AreEqual("disabled", state.left);
+            Assert.IsFalse(state.clock_ready);
+            state = new RosOdometry.TrackingState(true, true, false, false, false, true);
+            Assert.AreEqual("unknown", state.right);
+            state = new RosOdometry.TrackingState(false, true, false, false, false, true);
+            Assert.AreEqual("lost", state.headset);
+            Assert.AreEqual("unknown", state.left);
+            Assert.Throws<ArgumentException>(
+                () => RosOdometry.Settings.Parse(
+                    "{\"reportTrackingState\":true,\"leftControllerTopic\":\"quest/odom/tracking_state\"}"
+                )
+            );
+        }
+
+        [TestCase(false, false)]
+        [TestCase(true, true)]
+        [TestCase(true, false)]
+        [TestCase(false, true)]
+        public void SelectsHeadsetOutputsIndependentlyOfGrips(bool odom, bool controllers)
+        {
+            var settings = RosOdometry.Settings.Parse(
+                "{\"rosNamespace\":\"rig\",\"publishHeadsetPose\":true,"
+                    + "\"headsetPoseTopic\":\"/custom/head\","
+                    + $"\"publishOdometry\":{odom.ToString().ToLowerInvariant()},"
+                    + $"\"trackControllers\":{controllers.ToString().ToLowerInvariant()}}}"
+            );
+            Assert.AreEqual(odom, settings.publishOdometry);
+            Assert.IsTrue(settings.publishHeadsetPose);
+            Assert.AreEqual("/custom/head", settings.headsetPoseTopic);
+            Assert.AreEqual("/rig/quest/odom", settings.topic);
+            Assert.AreEqual(controllers, settings.trackControllers);
+        }
+
+        [Test]
+        public void RequiresHeadsetStreamForWake()
+        {
+            Assert.Throws<ArgumentException>(
+                () => RosOdometry.Settings.Parse("{\"publishOdometry\":false}")
+            );
+        }
+
+        [TestCase("/rig/quest/odom")]
+        [TestCase("quest/left_controller/pose")]
+        [TestCase("/rig/quest/right_controller/pose")]
+        [TestCase("quest/odom/clock_request")]
+        [TestCase("quest/odom/covariance_config")]
+        [TestCase("bad name")]
+        public void RejectsInvalidHeadsetTopicsAfterResolution(string topic)
+        {
+            Assert.Throws<ArgumentException>(
+                () => RosOdometry.Settings.Parse(
+                    "{\"rosNamespace\":\"rig\",\"alignClock\":true,\"publishHeadsetPose\":true,"
+                        + $"\"headsetPoseTopic\":\"{topic}\"}}"
+                )
+            );
         }
 
         [TestCase("/quest/odom")]

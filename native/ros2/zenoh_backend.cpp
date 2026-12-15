@@ -92,7 +92,7 @@ struct Writer {
     int64_t sequence = 0;
 
     bool open(const z_loaned_session_t *session, const string &key, const string &token,
-              bool reliable)
+              bool reliable, bool express)
     {
         // rmw_zenoh derives the endpoint GID from the complete liveliness token.
         auto gid = XXH3_128bits(token.data(), token.size());
@@ -101,7 +101,9 @@ struct Writer {
         memcpy(metadata.data() + 25, &gid.high64, 8);
         z_publisher_options_t opts;
         z_publisher_options_default(&opts);
-        opts.is_express = true;
+        // Let the router batch a burst of poses under backpressure. Forcing
+        // every grip into a separate batch can exhaust its transmit queue.
+        opts.is_express = express;
         opts.reliability = reliable ? Z_RELIABILITY_RELIABLE : Z_RELIABILITY_BEST_EFFORT;
         opts.congestion_control = Z_CONGESTION_CONTROL_DROP; // KEEP_LAST(1)
         z_view_keyexpr_t ke;
@@ -134,7 +136,7 @@ struct Writer {
 };
 
 struct Client {
-    enum Endpoint { Pose = 1, Control, Probe, Reply, LeftGrip, RightGrip, EndpointCount };
+    enum Endpoint { Odometry = 1, Control, Probe, Reply, LeftGrip, RightGrip, Headset, Tracking, EndpointCount };
 
     std::atomic<bool> disconnected{false};
     std::mutex mutex;
@@ -142,7 +144,7 @@ struct Client {
     string domain, prefix, node;
     bool humble = false;
     Owner<z_owned_session_t> session;
-    Writer poses, replies, grips[2];
+    Writer odometry, replies, poses[QN_POSE_COUNT], tracking;
     Owner<ze_owned_advanced_subscriber_t> control;
     Owner<z_owned_subscriber_t> probes;
     std::array<Owner<z_owned_liveliness_token_t>, EndpointCount> tokens;
@@ -210,16 +212,18 @@ struct Client {
         Writer *writer = nullptr;
         const char *type = std_msgs_msg_dds__String__desc.m_typename;
         const char *hash = QN_STRING_RIHS;
-        if (id == Pose) {
-            writer = &poses;
+        if (id == Odometry) {
+            writer = &odometry;
             type = nav_msgs_msg_dds__Odometry__desc.m_typename;
             hash = QN_ODOM_RIHS;
-        } else if (id == LeftGrip || id == RightGrip) {
-            writer = &grips[id - LeftGrip];
+        } else if (id >= LeftGrip && id <= Headset) {
+            writer = &poses[id - LeftGrip];
             type = geometry_msgs_msg_dds__PoseStamped__desc.m_typename;
             hash = QN_POSE_RIHS;
         } else if (id == Reply) {
             writer = &replies;
+        } else if (id == Tracking) {
+            writer = &tracking;
         }
         string suffix = string("/") + type + "/" + (humble ? "TypeHashNotSupported" : hash);
         string key = domain + topic + suffix;
@@ -229,7 +233,7 @@ struct Client {
         string token = prefix + std::to_string(id) + (writer ? "/MP" : "/MS") + node + "/" +
                        mangle(topic) + suffix + "/" + qos;
         if (writer) {
-            if (!writer->open(z_loan(session.value), key, token, reliable))
+            if (!writer->open(z_loan(session.value), key, token, reliable, id == Reply))
                 return false;
         } else {
             z_view_keyexpr_t ke;
@@ -288,9 +292,13 @@ struct Client {
         string name(z_string_data(z_loan(id.value)), z_string_len(z_loan(id.value)));
         prefix = "@ros2_lv/" + domain + "/" + name + "/0/";
         node = "/%/" + mangle("/" + ns) + "/questnav_headset";
-        return announce(0, prefix + "0/NN" + node) && endpoint(Pose, topic, reliable) &&
-               endpoint(Control, topic + (topic.size() <= 235 ? "/covariance_config" : "/c"), true) &&
-               zp_start_read_task(z_loan_mut(session.value), nullptr) == 0;
+        if (!announce(0, prefix + "0/NN" + node))
+            return false;
+        if (!topic.empty() &&
+            (!endpoint(Odometry, topic, reliable) ||
+             !endpoint(Control, topic + (topic.size() <= 235 ? "/covariance_config" : "/c"), true)))
+            return false;
+        return zp_start_read_task(z_loan_mut(session.value), nullptr) == 0;
     }
 };
 std::unique_ptr<Client> client;
@@ -320,6 +328,22 @@ try {
     return -1;
 }
 
+int zenoh_tracking_open(const char *topic)
+try {
+    return client->endpoint(Client::Tracking, topic, false) ? 0 : -1;
+} catch (...) {
+    return -1;
+}
+
+int zenoh_tracking_send(const char *text)
+try {
+    if (client->disconnected.load())
+        return -1;
+    return client->tracking.put([text](Cdr &cdr) { cdr << text; });
+} catch (...) {
+    return -1;
+}
+
 int zenoh_clock_open(const char *query, const char *reply)
 try {
     return client->endpoint(Client::Reply, reply, false) &&
@@ -339,24 +363,24 @@ int zenoh_write(const nav_msgs_msg_dds__Odometry_ *message)
 try {
     if (client->disconnected.load())
         return -1;
-    return client->poses.put([message](Cdr &cdr) { write_odometry(cdr, *message); });
+    return client->odometry.put([message](Cdr &cdr) { write_odometry(cdr, *message); });
 } catch (...) {
     return -1;
 }
 
-int zenoh_controllers_open(const char *left, const char *right, int reliable)
+int zenoh_pose_open(int index, const char *topic, int reliable)
 try {
-    return client->endpoint(Client::LeftGrip, left, reliable) &&
-                   client->endpoint(Client::RightGrip, right, reliable) ? 0 : -1;
+    auto id = static_cast<Client::Endpoint>(Client::LeftGrip + index);
+    return client->endpoint(id, topic, reliable) ? 0 : -1;
 } catch (...) {
     return -1;
 }
 
-int zenoh_write_controller(int hand, const geometry_msgs_msg_dds__PoseStamped_ *message)
+int zenoh_write_pose(int index, const geometry_msgs_msg_dds__PoseStamped_ *message)
 try {
     if (client->disconnected.load())
         return -1;
-    return client->grips[hand].put([message](Cdr &cdr) { write_pose_stamped(cdr, *message); });
+    return client->poses[index].put([message](Cdr &cdr) { write_pose_stamped(cdr, *message); });
 } catch (...) {
     return -1;
 }
@@ -375,11 +399,18 @@ int zenoh_take_control(char *out, int capacity)
 
 int zenoh_readers()
 {
-    z_matching_status_t status{};
-    if (client->disconnected.load() || z_session_is_closed(z_loan(client->session.value)) ||
-        z_publisher_get_matching_status(z_loan(client->poses.publisher.value), &status))
+    if (client->disconnected.load() || z_session_is_closed(z_loan(client->session.value)))
         return -1;
-    return status.matching ? 1 : 0;
+    int count = 0;
+    for (auto *writer : {&client->odometry, &client->poses[QN_HEADSET]}) {
+        if (!z_internal_check(writer->publisher.value))
+            continue;
+        z_matching_status_t status{};
+        if (z_publisher_get_matching_status(z_loan(writer->publisher.value), &status))
+            return -1;
+        count += status.matching;
+    }
+    return count;
 }
 
 void zenoh_close() { client.reset(); }

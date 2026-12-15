@@ -41,8 +41,12 @@ configured in the app's external files directory. For example, save this as
 ```json
 {
   "domainId": 0,
-  "topic": "/quest/odom",
+  "topic": "quest/odom",
+  "publishOdometry": true,
+  "publishHeadsetPose": false,
+  "headsetPoseTopic": "quest/headset/pose",
   "trackControllers": true,
+  "reportTrackingState": false,
   "leftControllerTopic": "quest/left_controller/pose",
   "rightControllerTopic": "quest/right_controller/pose",
   "childFrame": "quest_link",
@@ -60,6 +64,39 @@ configured in the app's external files directory. For example, save this as
 ```sh
 adb -d push ros2.json /sdcard/Android/data/gg.QuestNav.QuestNav/files/ros2.json
 ```
+
+### Choose the headset outputs
+
+Set the two booleans in `ros2.json` and restart the app. Match the host
+profile's `headset_output` launch argument to the selected row.
+
+| Host setting | `publishOdometry` | `publishHeadsetPose` | Center-eye output |
+| --- | --- | --- | --- |
+| `odom` (default) | true | false | `nav_msgs/msg/Odometry` on `/quest/odom` |
+| `both` | true | true | Odometry and the stamped pose |
+| `pose` | false | true | `geometry_msgs/msg/PoseStamped` on `/quest/headset/pose` |
+
+Use odometry for body velocity, covariance and the child frame. Choose
+stamped poses for a uniform interface to the headset and grips. With
+`both`, the header and pose are copied from one normalized center-eye
+sample. Treat the pair as one measurement in a state estimator.
+`trackControllers` works independently in all three modes.
+
+The app rejects two disabled headset outputs and overlapping stream names.
+Relative topics inherit `rosNamespace`, and absolute topics keep their names.
+Keep `topic` distinct from `headsetPoseTopic` even in pose-only mode.
+`topic` still determines the clock endpoints. Pose-only mode creates no
+odometry writer or covariance reader. The host profile uses the headset
+pose for wake confirmation, so give each robot a unique pose topic.
+
+Optionally set `reportTrackingState` to true and launch the host with
+`tracking_status:=true`. At up to 4 Hz, QuestNav publishes a best-effort
+`std_msgs/msg/String` JSON report on `<topic>/tracking_state` (or `/s` as
+the suffix for base names over 235 characters). The `headset`, `left`
+and `right` fields indicate `tracked`, `lost`, `unknown` or `disabled`.
+`clock_ready` indicates whether alignment allows pose output. This
+report describes the source. The host independently measures message
+freshness. A paused app may stop sending both reports and poses.
 
 ### Handheld controllers
 
@@ -80,9 +117,9 @@ ros2 topic echo /quest/right_controller/pose --qos-reliability best_effort --onc
 
 Each controller needs both position and rotation tracking. An unavailable
 grip stops publishing independently until tracking returns. Bare hands
-are excluded. Loss of headset tracking suspends all three streams. The HUD
-shows which grips the last local write included. The reader count still
-refers to headset odometry. Check for fresh messages at the subscriber.
+are excluded. Loss of headset tracking suspends every pose stream. The HUD
+shows which grips the last local write included. The DDS reader count
+includes the enabled headset writers. Check freshness at the subscriber.
 
 Set `trackControllers` to `false` to disable both grip writers.
 Relative `leftControllerTopic` and `rightControllerTopic` names follow
@@ -318,16 +355,25 @@ python3 native/ros2/test_interop.py /tmp/questnav-host/interop_publisher --vendo
 python3 native/ros2/test_interop.py /tmp/questnav-host/interop_publisher --vendor zenoh --peer 127.0.0.1 --protocol udp --best-effort
 ```
 
-Add or remove `--best-effort` to test either QoS. The `questnav_odom`
-package also has clock, graph and router restart tests. Set
+Add or remove `--best-effort` to test either QoS. Use `--headset-output both`
+or `--headset-output pose` to change the default odometry-only test and
+`--no-controllers` to disable the grip writers. Use `--strict` on loopback
+to require every expected frame, including all 351 center-eye measurements.
+The test matches the two headset outputs by frame and timestamp, checks
+their pose fields, and verifies that disabled publishers are absent.
+CTest also injects individual transport failures and tests clock expiry.
+
+The `questnav_odom` package also has clock, graph and router restart tests. Set
 `QUESTNAV_TEST_CLOCK_LIBRARY=/tmp/questnav-host/libquestnav_ros2.so`
 when running its test suite.
 
 For a cross-device test, run the Python script
 without a publisher argument on the ROS host. On the headset run the ARM64
-`interop_publisher DOMAIN HEADSET_IP /questnav_test/odom VENDOR PEER [RELIABLE PORT UDP HUMBLE]`
-alongside the plugin with `LD_LIBRARY_PATH` set to its directory. The final
-four arguments are all optional together. Boolean fields take 0 or 1.
+`interop_publisher DOMAIN HEADSET_IP /questnav_test/odom VENDOR PEER [RELIABLE PORT UDP HUMBLE [MODE CONTROLLERS]]`
+alongside the plugin with `LD_LIBRARY_PATH` set to its directory. Supply
+the transport options together, then optionally select `odom`, `both` or
+`pose` and the controller flag. Boolean fields take 0 or 1. Match these
+choices with the host's `--headset-output` and `--no-controllers` options.
 Use the robot address for the Zenoh peer and an empty peer for Fast DDS TCP.
 An isolated domain lets the production scene keep publishing during the test. The
 subscriber checks pose and body twist, retained configuration at startup,
@@ -335,7 +381,19 @@ adaptive residuals, a live fixed override, alternating quaternion signs
 and tracking segment resets. It also checks the two grip topics
 `/questnav_test/left_controller/pose` and `/questnav_test/right_controller/pose`
 for matching headers, independent dropouts, invalid samples and recovery.
-These two test topics stay fixed when overriding `--topic` for odometry.
+The two grip topics and `/questnav_test/headset/pose` stay fixed when
+overriding `--topic` for odometry.
+
+On 15 December 2026 the selectable-output build passed 84 strict local
+interop runs on Lyrical. All seven transport combinations ran with both
+reliability settings, all three output modes and controllers on and off.
+
+On the same day, Quest 3S build `0.1.6-headset-pose-dev` ran in `both`
+mode over USB NCM with Cyclone DDS and RViz on ROS 2 Lyrical. A 20-second
+check with both controllers moving matched 2,399 complete sets of
+odometry, headset pose and both grips at 119.95 Hz. All matched headset
+poses were identical to their odometry poses. The longest callback gap
+was 14.36 ms. The other modes still need hardware checks on this build.
 
 On 10 December 2026 the earlier DDS-only ARM64 library passed this test on a Quest
 3S over USB NCM with all twelve combinations of DDS writer, host DDS RMW and

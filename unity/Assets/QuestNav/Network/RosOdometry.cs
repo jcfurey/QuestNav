@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -19,7 +20,11 @@ namespace QuestNav.Network
             public int domainId = 0;
             public string rosNamespace = "";
             public string topic = "quest/odom";
+            public bool publishOdometry = true;
+            public bool publishHeadsetPose = false;
+            public string headsetPoseTopic = "quest/headset/pose";
             public bool trackControllers = true;
+            public bool reportTrackingState = false;
             public string leftControllerTopic = "quest/left_controller/pose";
             public string rightControllerTopic = "quest/right_controller/pose";
             public string childFrame = "";
@@ -85,7 +90,27 @@ namespace QuestNav.Network
                     throw new ArgumentException("Invalid ROS namespace");
                 settings.rosNamespace = ns;
                 string prefix = ns.Length == 0 ? "" : ns + "/";
+                if (!settings.publishOdometry && !settings.publishHeadsetPose)
+                    throw new ArgumentException(
+                        "Enable publishOdometry or publishHeadsetPose for headset wake detection"
+                    );
                 settings.topic = ResolveTopic(prefix, settings.topic);
+                settings.headsetPoseTopic = ResolveTopic(prefix, settings.headsetPoseTopic);
+                // Keep the odometry topic reserved even in pose-only mode. It
+                // remains the base for clock traffic and must never change type.
+                var topics = new HashSet<string> { settings.topic };
+                bool shortNames = settings.topic.Length > 235;
+                if (settings.publishOdometry)
+                    topics.Add(settings.topic + (shortNames ? "/c" : "/covariance_config"));
+                if (settings.alignClock)
+                {
+                    topics.Add(settings.topic + (shortNames ? "/q" : "/clock_request"));
+                    topics.Add(settings.topic + (shortNames ? "/r" : "/clock_reply"));
+                }
+                if (settings.reportTrackingState)
+                    topics.Add(settings.topic + (shortNames ? "/s" : "/tracking_state"));
+                if (settings.publishHeadsetPose && !topics.Add(settings.headsetPoseTopic))
+                    throw new ArgumentException("Headset pose needs a distinct topic");
                 if (settings.trackControllers)
                 {
                     settings.leftControllerTopic = ResolveTopic(
@@ -97,9 +122,8 @@ namespace QuestNav.Network
                         settings.rightControllerTopic
                     );
                     if (
-                        settings.leftControllerTopic == settings.rightControllerTopic
-                        || settings.leftControllerTopic == settings.topic
-                        || settings.rightControllerTopic == settings.topic
+                        !topics.Add(settings.leftControllerTopic)
+                        || !topics.Add(settings.rightControllerTopic)
                     )
                         throw new ArgumentException("Headset and controller topics must be distinct");
                 }
@@ -194,7 +218,7 @@ namespace QuestNav.Network
         private static extern int qn_wired_address(StringBuilder output, int size);
 
         [DllImport(Library)]
-        private static extern int qn_open_dds(
+        private static extern int qn_open_dds_outputs(
             int domain,
             string address,
             string topic,
@@ -204,11 +228,13 @@ namespace QuestNav.Network
             int tcpPort,
             int adaptive,
             double[] poseVariance,
-            double[] twistVariance
+            double[] twistVariance,
+            int publishOdometry,
+            string headsetPoseTopic
         );
 
         [DllImport(Library)]
-        private static extern int qn_open_zenoh(
+        private static extern int qn_open_zenoh_outputs(
             int domain,
             string address,
             string topic,
@@ -220,7 +246,9 @@ namespace QuestNav.Network
             int humble,
             int adaptive,
             double[] poseVariance,
-            double[] twistVariance
+            double[] twistVariance,
+            int publishOdometry,
+            string headsetPoseTopic
         );
 
         [DllImport(Library)]
@@ -244,6 +272,12 @@ namespace QuestNav.Network
         private static extern int qn_readers();
 
         [DllImport(Library)]
+        private static extern int qn_tracking_open();
+
+        [DllImport(Library)]
+        private static extern int qn_tracking_send(string text);
+
+        [DllImport(Library)]
         private static extern int qn_clock_open(string topic, string session);
 
         [DllImport(Library)]
@@ -265,6 +299,7 @@ namespace QuestNav.Network
         private readonly StringBuilder addressBuffer = new StringBuilder(16);
         private string parentFrame;
         private double nextControlCheck;
+        private double nextTrackingReport;
         private double lastSample;
         private double nextNetworkCheck;
         private Task<int> opening;
@@ -299,7 +334,7 @@ namespace QuestNav.Network
         private int Open(string address)
         {
             int result = Zenoh
-                ? qn_open_zenoh(
+                ? qn_open_zenoh_outputs(
                     settings.domainId,
                     address,
                     settings.topic,
@@ -311,9 +346,11 @@ namespace QuestNav.Network
                     settings.zenohHumble ? 1 : 0,
                     settings.adaptiveCovariance ? 1 : 0,
                     settings.poseVariance,
-                    settings.twistVariance
+                    settings.twistVariance,
+                    settings.publishOdometry ? 1 : 0,
+                    settings.publishHeadsetPose ? settings.headsetPoseTopic : null
                 )
-                : qn_open_dds(
+                : qn_open_dds_outputs(
                     settings.domainId,
                     address,
                     settings.topic,
@@ -323,7 +360,9 @@ namespace QuestNav.Network
                     settings.wireProtocol == "tcp" ? settings.fastddsTcpPort : 0,
                     settings.adaptiveCovariance ? 1 : 0,
                     settings.poseVariance,
-                    settings.twistVariance
+                    settings.twistVariance,
+                    settings.publishOdometry ? 1 : 0,
+                    settings.publishHeadsetPose ? settings.headsetPoseTopic : null
                 );
             if (result != 0)
                 return result;
@@ -333,6 +372,8 @@ namespace QuestNav.Network
                     settings.rightControllerTopic,
                     settings.reliable ? 1 : 0
                 );
+            if (result == 0 && settings.reportTrackingState)
+                result = qn_tracking_open();
             if (result == 0 && settings.alignClock)
                 result = qn_clock_open(settings.topic, Guid.NewGuid().ToString("N"));
             if (result != 0)
@@ -348,6 +389,7 @@ namespace QuestNav.Network
                 return;
             }
             Address = address;
+            nextTrackingReport = 0;
             UpdateStatus();
         }
 
@@ -418,11 +460,43 @@ namespace QuestNav.Network
             }
             if (Address != null && settings.alignClock)
                 qn_clock_tick();
-            if (Address == null || now < nextControlCheck)
+            if (!settings.publishOdometry || Address == null || now < nextControlCheck)
                 return;
             nextControlCheck = now + 0.1;
             if (qn_poll_control() < 0)
                 Debug.LogWarning("Ignored invalid ROS covariance configuration");
+        }
+
+        [Serializable]
+        public struct TrackingState
+        {
+            public string headset;
+            public string left;
+            public string right;
+            public bool clock_ready;
+
+            public TrackingState(
+                bool tracking,
+                bool controllers,
+                bool inputFocus,
+                bool leftTracked,
+                bool rightTracked,
+                bool clockReady
+            )
+            {
+                string Grip(bool tracked)
+                {
+                    if (!controllers)
+                        return "disabled";
+                    if (!tracking || !inputFocus)
+                        return "unknown";
+                    return tracked ? "tracked" : "lost";
+                }
+                headset = tracking ? "tracked" : "lost";
+                left = Grip(leftTracked);
+                right = Grip(rightTracked);
+                clock_ready = clockReady;
+            }
         }
 
         public void Update(
@@ -431,10 +505,26 @@ namespace QuestNav.Network
             Vector3 position,
             Quaternion rotation,
             Pose? left = null,
-            Pose? right = null
+            Pose? right = null,
+            bool inputFocus = true
         )
         {
-            if (!tracking || Address == null || (settings.alignClock && qn_clock_ready() == 0))
+            bool ready = Address != null && (!settings.alignClock || qn_clock_ready() != 0);
+            if (settings.reportTrackingState && Address != null && now >= nextTrackingReport)
+            {
+                nextTrackingReport = now + 0.25;
+                var state = new TrackingState(
+                    tracking,
+                    TrackControllers,
+                    inputFocus,
+                    left.HasValue,
+                    right.HasValue,
+                    ready
+                );
+                // A failed diagnostic write cannot block pose delivery.
+                qn_tracking_send(JsonUtility.ToJson(state));
+            }
+            if (!tracking || !ready)
             {
                 ResetSegment();
                 return;
@@ -456,12 +546,19 @@ namespace QuestNav.Network
                 ResetSegment();
                 return;
             }
+            // An accepted frame may already be visible on another topic.
+            // Preserve its segment and acquisition time on partial delivery.
+            if (result == 2)
+                Status = $"{settings.middleware} partial headset delivery";
             if (result < 0)
             {
                 Status = $"{settings.middleware} write failed ({result})";
-                if (newSegment)
-                    ResetSegment();
-                return;
+                if (publishedGrips == 0)
+                {
+                    if (newSegment)
+                        ResetSegment();
+                    return;
+                }
             }
             lastSample = now;
         }

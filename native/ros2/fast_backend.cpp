@@ -30,13 +30,13 @@ using PoseStamped = geometry_msgs_msg_dds__PoseStamped_;
 class WireType : public TopicDataType
 {
   public:
-    enum Kind { Odometry, Grip, Text };
+    enum Kind { Odometry, Stamped, Text };
 
     explicit WireType(Kind kind) : kind_(kind)
     {
         if (kind == Text)
             set_name(std_msgs_msg_dds__String__desc.m_typename);
-        else if (kind == Grip)
+        else if (kind == Stamped)
             set_name(geometry_msgs_msg_dds__PoseStamped__desc.m_typename);
         else
             set_name(nav_msgs_msg_dds__Odometry__desc.m_typename);
@@ -53,7 +53,7 @@ class WireType : public TopicDataType
             cdr.serialize_encapsulation();
             if (kind_ == Text) {
                 cdr << *static_cast<const std::string *>(data);
-            } else if (kind_ == Grip) {
+            } else if (kind_ == Stamped) {
                 write_pose_stamped(cdr, *static_cast<const PoseStamped *>(data));
             } else {
                 write_odometry(cdr, *static_cast<const Odom *>(data));
@@ -69,7 +69,7 @@ class WireType : public TopicDataType
     {
         if (kind_ == Text)
             return 8 + static_cast<uint32_t>(static_cast<const std::string *>(data)->size()) + 1;
-        if (kind_ == Grip) {
+        if (kind_ == Stamped) {
             const auto &m = *static_cast<const PoseStamped *>(data);
             size_t end_parent = 12 + std::strlen(m.header.frame_id) + 1;
             return static_cast<uint32_t>(4 + ((end_parent + 7) & ~size_t(7)) + 7 * 8);
@@ -97,7 +97,7 @@ class WireType : public TopicDataType
     {
         if (kind_ == Text)
             return new std::string();
-        if (kind_ == Grip)
+        if (kind_ == Stamped)
             return new PoseStamped{};
         return new Odom{};
     }
@@ -105,7 +105,7 @@ class WireType : public TopicDataType
     {
         if (kind_ == Text)
             delete static_cast<std::string *>(data);
-        else if (kind_ == Grip)
+        else if (kind_ == Stamped)
             delete static_cast<PoseStamped *>(data);
         else
             delete static_cast<Odom *>(data);
@@ -121,11 +121,22 @@ class WireType : public TopicDataType
 };
 
 DomainParticipant *participant;
-DataWriter *writer, *grip_writers[2];
+DataWriter *writer, *pose_writers[QN_POSE_COUNT];
 DataReader *reader, *clock_reader;
-DataWriter *clock_writer;
+DataWriter *clock_writer, *tracking_writer;
 Publisher *publisher;
 Subscriber *subscriber;
+
+DataWriterQos pose_qos(int reliable, const char *hash)
+{
+    DataWriterQos wq;
+    wq.reliability().kind = reliable ? RELIABLE_RELIABILITY_QOS : BEST_EFFORT_RELIABILITY_QOS;
+    wq.reliability().max_blocking_time = {0, 1000000};
+    wq.history().depth = 1;
+    wq.representation().m_value = {XCDR_DATA_REPRESENTATION};
+    wq.user_data().assign(hash, hash + std::strlen(hash));
+    return wq;
+}
 } // namespace
 
 int fast_open(int domain, const char *address, const char *topic, const char *control,
@@ -163,28 +174,29 @@ try
     participant = DomainParticipantFactory::get_instance()->create_participant(domain, pq);
     if (!participant)
         return -1;
-    TypeSupport odom(new WireType(WireType::Odometry)), config(new WireType(WireType::Text));
-    odom.register_type(participant);
+    TypeSupport config(new WireType(WireType::Text));
     config.register_type(participant);
-    auto *t = participant->create_topic(topic, odom.get_type_name(), TOPIC_QOS_DEFAULT);
-    auto *c = participant->create_topic(control, config.get_type_name(), TOPIC_QOS_DEFAULT);
     publisher = participant->create_publisher(PUBLISHER_QOS_DEFAULT);
     subscriber = participant->create_subscriber(SUBSCRIBER_QOS_DEFAULT);
-    DataWriterQos wq;
-    wq.reliability().kind = reliable ? RELIABLE_RELIABILITY_QOS : BEST_EFFORT_RELIABILITY_QOS;
-    wq.reliability().max_blocking_time = {0, 1000000};
-    wq.history().depth = 1;
-    wq.representation().m_value = {XCDR_DATA_REPRESENTATION};
-    constexpr char odom_hash[] = QN_ODOM_HASH;
-    wq.user_data().assign(odom_hash, odom_hash + sizeof(odom_hash) - 1);
+    if (!publisher || !subscriber) {
+        fast_close();
+        return -1;
+    }
+    if (!*topic)
+        return 0;
+
+    TypeSupport odom(new WireType(WireType::Odometry));
+    odom.register_type(participant);
+    auto *t = participant->create_topic(topic, odom.get_type_name(), TOPIC_QOS_DEFAULT);
+    auto *c = participant->create_topic(control, config.get_type_name(), TOPIC_QOS_DEFAULT);
     DataReaderQos rq;
     rq.reliability().kind = RELIABLE_RELIABILITY_QOS;
     rq.durability().kind = TRANSIENT_LOCAL_DURABILITY_QOS;
     rq.history().depth = 1;
     constexpr char string_hash[] = QN_STRING_HASH;
     rq.user_data().assign(string_hash, string_hash + sizeof(string_hash) - 1);
-    writer = publisher && t ? publisher->create_datawriter(t, wq) : nullptr;
-    reader = subscriber && c ? subscriber->create_datareader(c, rq) : nullptr;
+    writer = t ? publisher->create_datawriter(t, pose_qos(reliable, QN_ODOM_HASH)) : nullptr;
+    reader = c ? subscriber->create_datareader(c, rq) : nullptr;
     if (reader && writer)
         return 0;
     fast_close();
@@ -202,45 +214,43 @@ void fast_close()
     }
     participant = nullptr;
     writer = nullptr;
-    grip_writers[0] = grip_writers[1] = nullptr;
+    for (auto &pose : pose_writers)
+        pose = nullptr;
     reader = clock_reader = nullptr;
-    clock_writer = nullptr;
+    clock_writer = tracking_writer = nullptr;
     publisher = nullptr;
     subscriber = nullptr;
 }
 
 int fast_readers()
 {
-    PublicationMatchedStatus s;
-    return writer && writer->get_publication_matched_status(s) == RETCODE_OK ? s.current_count : 0;
+    int count = 0;
+    for (auto *endpoint : {writer, pose_writers[QN_HEADSET]}) {
+        PublicationMatchedStatus status;
+        if (endpoint && endpoint->get_publication_matched_status(status) == RETCODE_OK)
+            count += status.current_count;
+    }
+    return count;
 }
 
 int fast_write(const Odom *message) { return writer->write(message) == RETCODE_OK ? 0 : -1; }
 
-int fast_controllers_open(const char *left, const char *right, int reliable)
+int fast_pose_open(int index, const char *topic, int reliable)
 try {
-    TypeSupport pose(new WireType(WireType::Grip));
-    if (pose.register_type(participant) != RETCODE_OK)
+    TypeSupport pose(new WireType(WireType::Stamped));
+    if (!participant->find_type(pose.get_type_name()) && pose.register_type(participant) != RETCODE_OK)
         return -1;
-    DataWriterQos qos = writer->get_qos();
-    qos.reliability().kind = reliable ? RELIABLE_RELIABILITY_QOS : BEST_EFFORT_RELIABILITY_QOS;
-    constexpr char hash[] = QN_POSE_HASH;
-    qos.user_data().assign(hash, hash + sizeof(hash) - 1);
-    for (int hand = 0; hand < 2; ++hand) {
-        auto *t = participant->create_topic(hand ? right : left, pose.get_type_name(),
-                                            TOPIC_QOS_DEFAULT);
-        grip_writers[hand] = t ? publisher->create_datawriter(t, qos) : nullptr;
-        if (!grip_writers[hand])
-            return -1;
-    }
-    return 0;
+    auto *t = participant->create_topic(topic, pose.get_type_name(), TOPIC_QOS_DEFAULT);
+    pose_writers[index] = t ? publisher->create_datawriter(t, pose_qos(reliable, QN_POSE_HASH))
+                            : nullptr;
+    return pose_writers[index] ? 0 : -1;
 } catch (...) {
     return -1;
 }
 
-int fast_write_controller(int hand, const PoseStamped *message)
+int fast_write_pose(int index, const PoseStamped *message)
 {
-    return grip_writers[hand]->write(message) == RETCODE_OK ? 0 : -1;
+    return pose_writers[index]->write(message) == RETCODE_OK ? 0 : -1;
 }
 
 static int take_string(DataReader *source, char *output, int capacity)
@@ -268,6 +278,24 @@ class ClockListener : public DataReaderListener
 };
 ClockListener clock_listener;
 } // namespace
+
+int fast_tracking_open(const char *topic)
+try {
+    auto *t = participant->create_topic(topic, std_msgs_msg_dds__String__desc.m_typename,
+                                        TOPIC_QOS_DEFAULT);
+    tracking_writer = t ? publisher->create_datawriter(t, pose_qos(false, QN_STRING_HASH)) : nullptr;
+    return tracking_writer ? 0 : -1;
+} catch (...) {
+    return -1;
+}
+
+int fast_tracking_send(const char *text)
+try {
+    const std::string value(text);
+    return tracking_writer->write(&value) == RETCODE_OK ? 0 : -1;
+} catch (...) {
+    return -1;
+}
 
 int fast_clock_open(const char *query, const char *reply)
 {

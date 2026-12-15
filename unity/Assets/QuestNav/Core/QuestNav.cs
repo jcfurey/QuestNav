@@ -582,14 +582,16 @@ namespace QuestNav.Core
             Transform eye = rig.centerEyeAnchor;
             if (tracking)
                 headsetStatus.RecordTrackedFrame(Time.frameCount);
-            bool grips = tracking && rosOdometry.TrackControllers && OVRManager.hasInputFocus;
+            bool inputFocus = OVRManager.hasInputFocus;
+            bool grips = tracking && rosOdometry.TrackControllers && inputFocus;
             rosOdometry.Update(
                 now,
                 tracking,
                 eye.position,
                 eye.rotation,
                 grips ? ControllerTracking.Grip(rig.trackingSpace, CommonUsages.LeftHand) : null,
-                grips ? ControllerTracking.Grip(rig.trackingSpace, CommonUsages.RightHand) : null
+                grips ? ControllerTracking.Grip(rig.trackingSpace, CommonUsages.RightHand) : null,
+                inputFocus
             );
         }
 

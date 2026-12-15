@@ -33,32 +33,40 @@ static int rejects_invalid(pose_sample s)
 
 int main(int argc, char **argv)
 {
-    if (argc != 6 && argc != 10) {
+    if (argc != 6 && argc != 10 && argc != 12) {
         fprintf(stderr, "usage: %s domain address topic cyclone|fastdds|zenoh peer-or-empty "
-                        "[reliable port udp humble]\n", argv[0]);
+                        "[reliable port udp humble [odom|both|pose controllers]]\n", argv[0]);
         return 2;
     }
     double pose[] = {.01, .02, .03, .04, .05, .06};
     double twist[] = {.1, .2, .3, .4, .5, .6};
     int reliable = argc == 6 || atoi(argv[6]);
+    const char *mode = argc == 12 ? argv[10] : "odom";
+    int odometry = strcmp(mode, "pose") != 0;
+    const char *headset = strcmp(mode, "odom") ? "/questnav_test/headset/pose" : NULL;
+    int controllers = argc != 12 || atoi(argv[11]);
     int opened;
     if (!strcmp(argv[4], "zenoh")) {
-        opened = qn_open_zenoh(atoi(argv[1]), argv[2], argv[3], "", argv[5],
-                               argc == 6 ? 7447 : atoi(argv[7]), argc == 10 && atoi(argv[8]),
-                               reliable, argc == 10 && atoi(argv[9]), 1, pose, twist);
+        opened = qn_open_zenoh_outputs(atoi(argv[1]), argv[2], argv[3], "", argv[5],
+                                       argc == 6 ? 7447 : atoi(argv[7]), argc >= 10 && atoi(argv[8]),
+                                       reliable, argc >= 10 && atoi(argv[9]), 1, pose, twist,
+                                       odometry, headset);
     } else {
-        int tcp_port = argc == 10 && !atoi(argv[8]) ? atoi(argv[7]) : 0;
-        opened = qn_open_dds(atoi(argv[1]), argv[2], argv[3], argv[5], reliable,
-                             !strcmp(argv[4], "fastdds"), tcp_port, 1, pose, twist);
+        int tcp_port = argc >= 10 && !atoi(argv[8]) ? atoi(argv[7]) : 0;
+        opened = qn_open_dds_outputs(atoi(argv[1]), argv[2], argv[3], argv[5], reliable,
+                                     !strcmp(argv[4], "fastdds"), tcp_port, 1, pose, twist,
+                                     odometry, headset);
     }
     if (opened != 0)
         return 3;
     int status = 4;
-    int ready = 0;
+    int ready = !odometry;
     const char *left_topic = "/questnav_test/left_controller/pose";
     const char *right_topic = "/questnav_test/right_controller/pose";
     if (qn_controllers_open(left_topic, left_topic, reliable) >= 0 ||
-        qn_controllers_open(left_topic, right_topic, reliable) != 0)
+        qn_controllers_open(argv[3], right_topic, reliable) >= 0 ||
+        (headset && qn_controllers_open(left_topic, headset, reliable) >= 0) ||
+        (controllers && qn_controllers_open(left_topic, right_topic, reliable) != 0))
         goto done;
     for (int i = 0; i < 1000 && !(ready && qn_readers()); i++) {
         if (qn_poll_control() > 0)
@@ -71,7 +79,9 @@ int main(int argc, char **argv)
     }
     if (qn_segment("quest_local_test", "quest_link") < 0)
         goto done;
-    int fixed = 0;
+    // Give the other independently discovered readers time to match as well.
+    sleep_ms(300);
+    int fixed = !odometry;
     for (int i = 0; i <= 350; i++) {
         double t = i * .01;
         double angle = 1.5707963267948966 + t;
@@ -102,7 +112,7 @@ int main(int argc, char **argv)
         int expected = (has_left && i != 100 && i != 102 ? 1 : 0) |
                        (has_right && i != 101 ? 2 : 0);
         if (qn_write_frame(&s, has_left ? &left : NULL, has_right ? &right : NULL, &mask) != 0 ||
-            mask != expected)
+            mask != (controllers ? expected : 0))
             goto done;
         sleep_ms(10);
     }
