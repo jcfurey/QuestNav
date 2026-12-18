@@ -46,8 +46,8 @@ namespace QuestNav.Tests
             state = new RosOdometry.TrackingState(false, true, false, false, false, true);
             Assert.AreEqual("lost", state.headset);
             Assert.AreEqual("unknown", state.left);
-            Assert.Throws<ArgumentException>(
-                () => RosOdometry.Settings.Parse(
+            Assert.Throws<ArgumentException>(() =>
+                RosOdometry.Settings.Parse(
                     "{\"reportTrackingState\":true,\"leftControllerTopic\":\"quest/odom/tracking_state\"}"
                 )
             );
@@ -75,8 +75,8 @@ namespace QuestNav.Tests
         [Test]
         public void RequiresHeadsetStreamForWake()
         {
-            Assert.Throws<ArgumentException>(
-                () => RosOdometry.Settings.Parse("{\"publishOdometry\":false}")
+            Assert.Throws<ArgumentException>(() =>
+                RosOdometry.Settings.Parse("{\"publishOdometry\":false}")
             );
         }
 
@@ -88,8 +88,8 @@ namespace QuestNav.Tests
         [TestCase("bad name")]
         public void RejectsInvalidHeadsetTopicsAfterResolution(string topic)
         {
-            Assert.Throws<ArgumentException>(
-                () => RosOdometry.Settings.Parse(
+            Assert.Throws<ArgumentException>(() =>
+                RosOdometry.Settings.Parse(
                     "{\"rosNamespace\":\"rig\",\"alignClock\":true,\"publishHeadsetPose\":true,"
                         + $"\"headsetPoseTopic\":\"{topic}\"}}"
                 )
@@ -101,8 +101,8 @@ namespace QuestNav.Tests
         [TestCase("invalid topic")]
         public void RejectsAmbiguousOrMalformedGripTopics(string left)
         {
-            Assert.Throws<ArgumentException>(
-                () => RosOdometry.Settings.Parse($"{{\"leftControllerTopic\":\"{left}\"}}")
+            Assert.Throws<ArgumentException>(() =>
+                RosOdometry.Settings.Parse($"{{\"leftControllerTopic\":\"{left}\"}}")
             );
         }
 

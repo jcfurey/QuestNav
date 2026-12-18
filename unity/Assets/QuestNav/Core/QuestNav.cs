@@ -576,19 +576,22 @@ namespace QuestNav.Core
             lastRosFrame = Time.frameCount;
             double now = rosOdometry.SampleTime();
             bool tracking = OVRManager.tracker != null && OVRManager.tracker.isPositionTracked;
-            if (hadTracking && !tracking)
+            rig.centerEyeAnchor.GetPositionAndRotation(out var position, out var rotation);
+            bool usable = tracking && RosOdometry.TrackingState.ValidPose(position, rotation);
+            if (hadTracking && !usable)
                 trackingLostEvents++;
-            hadTracking = tracking;
-            Transform eye = rig.centerEyeAnchor;
-            if (tracking)
+            hadTracking = usable;
+            if (usable)
                 headsetStatus.RecordTrackedFrame(Time.frameCount);
             bool inputFocus = OVRManager.hasInputFocus;
-            bool grips = tracking && rosOdometry.TrackControllers && inputFocus;
+            bool grips = usable && rosOdometry.TrackControllers && inputFocus;
+            // Pass through invalid samples so the writer breaks the velocity
+            // history while keeping the segment's clock anchor.
             rosOdometry.Update(
                 now,
                 tracking,
-                eye.position,
-                eye.rotation,
+                position,
+                rotation,
                 grips ? ControllerTracking.Grip(rig.trackingSpace, CommonUsages.LeftHand) : null,
                 grips ? ControllerTracking.Grip(rig.trackingSpace, CommonUsages.RightHand) : null,
                 inputFocus
@@ -605,7 +608,11 @@ namespace QuestNav.Core
                 return;
 
             float current = rosDisplay.displayFrequency;
-            float? request = rosRefresh.Request(now, current, rosDisplay.displayFrequenciesAvailable);
+            float? request = rosRefresh.Request(
+                now,
+                current,
+                rosDisplay.displayFrequenciesAvailable
+            );
             if (request.HasValue)
             {
                 Debug.Log($"[QuestNav] Display at {current} Hz, requesting {request.Value} Hz");
@@ -752,8 +759,7 @@ namespace QuestNav.Core
             if (rosMode)
             {
                 rosRefresh.Reset();
-                if (isPaused)
-                    rosOdometry?.Dispose();
+                rosOdometry?.SetPaused(isPaused);
                 return;
             }
             if (!initialized)

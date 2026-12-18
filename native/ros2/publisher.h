@@ -11,6 +11,9 @@ typedef struct {
     double seconds, x, y, z;
     quat q;
 } pose_sample;
+// Returns the live interface index (zero if absent). Empty address selects USB, then Ethernet.
+unsigned qn_wired_interface(const char *address, char *out, int capacity);
+int qn_wired_address(char *out, int capacity);
 int qn_open(int domain, const char *address, const char *topic, const char *peer, int reliable,
             int fast, int adaptive, const double *pose_variance, const double *twist_variance);
 int qn_open_dds(int domain, const char *address, const char *topic, const char *peer, int reliable,

@@ -9,6 +9,8 @@ using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using UnityEngine;
 
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("QuestNav.Tests.EditMode")]
+
 namespace QuestNav.Network
 {
     /// <summary>Direct wired DDS or Zenoh transport for local visual-inertial odometry.</summary>
@@ -31,6 +33,7 @@ namespace QuestNav.Network
             public bool alignClock = false;
             public string interfaceAddress = "";
             public string discoveryPeer = "";
+
             // An omitted middleware preserves the original ddsVendor configuration.
             public string middleware = "";
             public string ddsVendor = "cyclone";
@@ -86,7 +89,10 @@ namespace QuestNav.Network
                         );
                 }
                 string ns = (settings.rosNamespace ?? "").Trim('/');
-                if (ns.Length > 0 && !Regex.IsMatch(ns, @"^[A-Za-z_][A-Za-z_0-9]*(/[A-Za-z_][A-Za-z_0-9]*)*$"))
+                if (
+                    ns.Length > 0
+                    && !Regex.IsMatch(ns, @"^[A-Za-z_][A-Za-z_0-9]*(/[A-Za-z_][A-Za-z_0-9]*)*\z")
+                )
                     throw new ArgumentException("Invalid ROS namespace");
                 settings.rosNamespace = ns;
                 string prefix = ns.Length == 0 ? "" : ns + "/";
@@ -125,7 +131,9 @@ namespace QuestNav.Network
                         !topics.Add(settings.leftControllerTopic)
                         || !topics.Add(settings.rightControllerTopic)
                     )
-                        throw new ArgumentException("Headset and controller topics must be distinct");
+                        throw new ArgumentException(
+                            "Headset and controller topics must be distinct"
+                        );
                 }
                 if (string.IsNullOrEmpty(settings.childFrame))
                     settings.childFrame = prefix + "quest_link";
@@ -133,28 +141,23 @@ namespace QuestNav.Network
                     settings.domainId < 0
                     || settings.domainId > 232
                     || string.IsNullOrWhiteSpace(settings.childFrame)
-                    || (
-                        !string.IsNullOrEmpty(settings.discoveryPeer)
-                        && (
-                            !IPAddress.TryParse(settings.discoveryPeer, out var peer)
-                            || peer.AddressFamily != AddressFamily.InterNetwork
-                        )
-                    )
-                    || (
-                        !string.IsNullOrEmpty(settings.interfaceAddress)
-                        && (
-                            !IPAddress.TryParse(settings.interfaceAddress, out var ip)
-                            || ip.AddressFamily != AddressFamily.InterNetwork
-                        )
-                    )
+                    || !OptionalIPv4(settings.discoveryPeer)
+                    || !OptionalIPv4(settings.interfaceAddress)
                 )
-                    throw new ArgumentException(
-                        "Invalid ROS domain, child frame or IPv4 address"
-                    );
+                    throw new ArgumentException("Invalid ROS domain, child frame or IPv4 address");
                 ValidateVariance(settings.poseVariance);
                 ValidateVariance(settings.twistVariance);
                 return settings;
             }
+
+            // Match inet_pton. IPAddress.TryParse also accepts shorthand and hex.
+            private static bool OptionalIPv4(string value) =>
+                string.IsNullOrEmpty(value)
+                || (
+                    IPAddress.TryParse(value, out var ip)
+                    && ip.AddressFamily == AddressFamily.InterNetwork
+                    && ip.ToString() == value
+                );
 
             private static string ResolveTopic(string prefix, string name)
             {
@@ -209,13 +212,19 @@ namespace QuestNav.Network
 
             // An absent grip has a zero quaternion, rejected independently by the plugin.
             public static Sample Grip(double time, Pose? grip) =>
-                grip.HasValue ? new Sample(time, grip.Value.position, grip.Value.rotation) : default;
+                grip.HasValue
+                    ? new Sample(time, grip.Value.position, grip.Value.rotation)
+                    : default;
         }
 
         private const string Library = "questnav_ros2";
 
         [DllImport(Library)]
-        private static extern int qn_wired_address(StringBuilder output, int size);
+        private static extern uint qn_wired_interface(
+            string address,
+            StringBuilder output,
+            int size
+        );
 
         [DllImport(Library)]
         private static extern int qn_open_dds_outputs(
@@ -297,13 +306,20 @@ namespace QuestNav.Network
 
         private readonly Settings settings;
         private readonly StringBuilder addressBuffer = new StringBuilder(16);
+        private readonly Func<(string address, uint index)> resolve;
+        private readonly Func<string, int> open;
+        private readonly Action close;
+        private readonly Func<int> readers;
         private string parentFrame;
         private double nextControlCheck;
         private double nextTrackingReport;
         private double lastSample;
         private double nextNetworkCheck;
         private Task<int> opening;
-        private string openingAddress;
+        private Task closing;
+        private (string address, uint index) link;
+        private bool paused;
+        private int lastWriteError;
         private bool Zenoh => settings.middleware == "zenoh";
         private int publishedGrips;
         public bool TrackControllers => settings.trackControllers;
@@ -321,8 +337,32 @@ namespace QuestNav.Network
         public string Status { get; private set; } = "Waiting for wired link";
 
         public RosOdometry(Settings settings)
+            : this(settings, null, null, qn_close, qn_readers) { }
+
+        internal RosOdometry(
+            Settings settings,
+            Func<(string address, uint index)> resolve,
+            Func<string, int> open,
+            Action close,
+            Func<int> readers
+        )
         {
             this.settings = settings;
+            this.resolve = resolve ?? WiredLink;
+            this.open = open ?? Open;
+            this.close = close;
+            this.readers = readers;
+        }
+
+        private (string address, uint index) WiredLink()
+        {
+            addressBuffer.Clear();
+            uint index = qn_wired_interface(
+                settings.interfaceAddress,
+                addressBuffer,
+                addressBuffer.Capacity
+            );
+            return index == 0 ? default : (addressBuffer.ToString(), index);
         }
 
         public void ResetSegment()
@@ -366,92 +406,121 @@ namespace QuestNav.Network
                 );
             if (result != 0)
                 return result;
-            if (TrackControllers)
-                result = qn_controllers_open(
-                    settings.leftControllerTopic,
-                    settings.rightControllerTopic,
-                    settings.reliable ? 1 : 0
-                );
-            if (result == 0 && settings.reportTrackingState)
-                result = qn_tracking_open();
-            if (result == 0 && settings.alignClock)
-                result = qn_clock_open(settings.topic, Guid.NewGuid().ToString("N"));
+            try
+            {
+                if (TrackControllers)
+                    result = qn_controllers_open(
+                        settings.leftControllerTopic,
+                        settings.rightControllerTopic,
+                        settings.reliable ? 1 : 0
+                    );
+                if (result == 0 && settings.reportTrackingState)
+                    result = qn_tracking_open();
+                if (result == 0 && settings.alignClock)
+                    result = qn_clock_open(settings.topic, Guid.NewGuid().ToString("N"));
+            }
+            catch
+            {
+                close();
+                throw;
+            }
             if (result != 0)
-                qn_close();
+                close();
             return result;
         }
 
-        private void Opened(string address, int result)
+        // Only the main thread transfers ownership of the singleton native publisher.
+        // While a worker owns it, callbacks see no Address and cannot use its writers.
+        private void Disconnect()
         {
-            if (result != 0)
+            if (opening != null)
             {
-                Status = $"{settings.middleware} open failed ({result})";
-                return;
+                var pending = opening;
+                opening = null;
+                closing = Task.Run(async () =>
+                {
+                    if (await pending.ConfigureAwait(false) == 0)
+                        close();
+                });
             }
-            Address = address;
-            nextTrackingReport = 0;
-            UpdateStatus();
+            else if (Address != null)
+                closing = Task.Run(close);
+            Address = null;
+            link = default;
+            ResetSegment();
         }
 
-        private void UpdateStatus()
+        public void SetPaused(bool value)
         {
-            if (Address == null)
-            {
-                Status = "Waiting for wired link";
-                return;
-            }
-            int readers = qn_readers();
-            if (readers < 0 && Zenoh)
-            {
-                Dispose();
-                Status = "Zenoh disconnected, retrying";
-                return;
-            }
-            Status = Zenoh
-                ? $"Zenoh {settings.wireProtocol} {(readers > 0 ? "matched" : "waiting for reader")}"
-                : $"{settings.middleware} {settings.wireProtocol} readers: {readers}";
+            paused = value;
+            if (paused)
+                Disconnect();
+            else
+                nextNetworkCheck = 0;
         }
 
         private void CheckNetwork()
         {
-            string address = settings.interfaceAddress;
-            if (string.IsNullOrEmpty(address))
+            var current = resolve();
+            if (Address != null && current != link)
             {
-                addressBuffer.Clear();
-                address =
-                    qn_wired_address(addressBuffer, addressBuffer.Capacity) != 0
-                        ? addressBuffer.ToString()
-                        : null;
+                Disconnect();
+                nextNetworkCheck = 0;
+                Status = "Waiting for wired link";
+                return;
             }
-            if (address != Address)
+            if (current.address == null)
             {
-                Dispose();
-                if (address != null)
-                {
-                    if (Zenoh || settings.wireProtocol == "tcp")
-                    {
-                        // Never wait for a router handshake on a render callback.
-                        Status = $"Connecting {settings.middleware} {settings.wireProtocol}";
-                        openingAddress = address;
-                        opening = Task.Run(() => Open(address));
-                    }
-                    else
-                        Opened(address, Open(address));
-                    return;
-                }
+                Status = "Waiting for wired link";
+                return;
             }
-            UpdateStatus();
+            if (Address == null)
+            {
+                Status = $"Connecting {settings.middleware} {settings.wireProtocol}";
+                link = current;
+                opening = Task.Run(() => open(current.address));
+                return;
+            }
+            int count = readers();
+            if (count < 0 && Zenoh)
+            {
+                Disconnect();
+                Status = "Zenoh disconnected, retrying";
+                return;
+            }
+            lastWriteError = 0;
+            Status = Zenoh
+                ? $"Zenoh {settings.wireProtocol} {(count > 0 ? "matched" : "waiting for reader")}"
+                : $"{settings.middleware} {settings.wireProtocol} readers: {count}";
         }
 
         public void Maintain(double now)
         {
+            if (paused)
+                return;
+            if (closing != null)
+            {
+                if (!closing.IsCompleted)
+                    return;
+                FinishClose();
+            }
             if (opening != null)
             {
                 if (!opening.IsCompleted)
                     return;
                 var task = opening;
                 opening = null;
-                Opened(openingAddress, task.GetAwaiter().GetResult());
+                int result = task.GetAwaiter().GetResult();
+                if (result != 0)
+                {
+                    Status = $"{settings.middleware} open failed ({result})";
+                    nextNetworkCheck = now + 1;
+                    return;
+                }
+                Address = link.address;
+                nextTrackingReport = 0;
+                // Recheck even a fast handshake before making the publisher available.
+                nextNetworkCheck = 0;
             }
             if (now >= nextNetworkCheck)
             {
@@ -474,6 +543,43 @@ namespace QuestNav.Network
             public string left;
             public string right;
             public bool clock_ready;
+
+            // Mirror native normalize_pose for source diagnostics. A transport
+            // failure cannot tell us whether an OpenXR pose was usable.
+            internal static bool ValidPose(Vector3 position, Quaternion rotation)
+            {
+                double norm2 =
+                    (double)rotation.x * rotation.x
+                    + (double)rotation.y * rotation.y
+                    + (double)rotation.z * rotation.z
+                    + (double)rotation.w * rotation.w;
+                return float.IsFinite(position.x)
+                    && float.IsFinite(position.y)
+                    && float.IsFinite(position.z)
+                    && norm2 > 0.95 * 0.95
+                    && norm2 < 1.05 * 1.05;
+            }
+
+            internal static TrackingState FromPoses(
+                Pose? head,
+                Pose? left,
+                Pose? right,
+                bool controllers,
+                bool inputFocus,
+                bool clockReady
+            )
+            {
+                static bool Valid(Pose? pose) =>
+                    pose.HasValue && ValidPose(pose.Value.position, pose.Value.rotation);
+                return new TrackingState(
+                    Valid(head),
+                    controllers,
+                    inputFocus,
+                    Valid(left),
+                    Valid(right),
+                    clockReady
+                );
+            }
 
             public TrackingState(
                 bool tracking,
@@ -510,29 +616,47 @@ namespace QuestNav.Network
         )
         {
             bool ready = Address != null && (!settings.alignClock || qn_clock_ready() != 0);
+            if (tracking && ready)
+                WriteFrame(now, position, rotation, left, right);
+            else
+                ResetSegment();
+
+            // Serialize the low-rate diagnostic only after delivering the poses.
             if (settings.reportTrackingState && Address != null && now >= nextTrackingReport)
             {
                 nextTrackingReport = now + 0.25;
-                var state = new TrackingState(
-                    tracking,
+                var state = TrackingState.FromPoses(
+                    tracking ? new Pose(position, rotation) : null,
+                    left,
+                    right,
                     TrackControllers,
                     inputFocus,
-                    left.HasValue,
-                    right.HasValue,
-                    ready
+                    !settings.alignClock || qn_clock_ready() != 0
                 );
-                // A failed diagnostic write cannot block pose delivery.
                 qn_tracking_send(JsonUtility.ToJson(state));
             }
-            if (!tracking || !ready)
-            {
-                ResetSegment();
-                return;
-            }
+        }
+
+        private void WriteFrame(
+            double now,
+            Vector3 position,
+            Quaternion rotation,
+            Pose? left,
+            Pose? right
+        )
+        {
             bool newSegment = parentFrame == null || now - lastSample > 1;
             if (newSegment)
             {
-                string prefix = settings.rosNamespace.Length == 0 ? "" : settings.rosNamespace + "/";
+                // There is no velocity history to interrupt yet. Wait for a usable
+                // first pose before allocating a frame ID and installing it natively.
+                if (!TrackingState.ValidPose(position, rotation))
+                {
+                    ResetSegment();
+                    return;
+                }
+                string prefix =
+                    settings.rosNamespace.Length == 0 ? "" : settings.rosNamespace + "/";
                 parentFrame = prefix + "quest_local_" + Guid.NewGuid().ToString("N");
                 if (qn_segment(parentFrame, settings.childFrame) < 0)
                     throw new ArgumentException("Invalid ROS frame");
@@ -548,34 +672,35 @@ namespace QuestNav.Network
             }
             // An accepted frame may already be visible on another topic.
             // Preserve its segment and acquisition time on partial delivery.
-            if (result == 2)
-                Status = $"{settings.middleware} partial headset delivery";
-            if (result < 0)
+            if (result != 0 && result != lastWriteError)
             {
-                Status = $"{settings.middleware} write failed ({result})";
-                if (publishedGrips == 0)
-                {
-                    if (newSegment)
-                        ResetSegment();
-                    return;
-                }
+                lastWriteError = result;
+                Status =
+                    result == 2
+                        ? $"{settings.middleware} partial headset delivery"
+                        : $"{settings.middleware} write failed ({result})";
+            }
+            if (result < 0 && publishedGrips == 0)
+            {
+                if (newSegment)
+                    ResetSegment();
+                return;
             }
             lastSample = now;
         }
 
+        private void FinishClose()
+        {
+            var task = closing;
+            closing = null;
+            task?.GetAwaiter().GetResult();
+        }
+
         public void Dispose()
         {
-            if (opening != null)
-            {
-                var task = opening;
-                opening = null;
-                if (task.GetAwaiter().GetResult() == 0)
-                    qn_close();
-            }
-            if (Address != null)
-                qn_close();
-            Address = null;
-            ResetSegment();
+            // Drain workers only on final destruction, before another scene can open.
+            SetPaused(true);
+            FinishClose();
         }
     }
 }

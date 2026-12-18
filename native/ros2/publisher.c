@@ -1,13 +1,11 @@
-// QuestNav's Unity main thread owns one publisher and calls these functions serially.
+// Unity serializes open/close on workers with frame delivery on the main thread.
 #include "fast_backend.h"
 #include "zenoh_backend.h"
 #include "clock_align.h"
 #include <arpa/inet.h>
 #include <dds/dds.h>
 #include <float.h>
-#include <ifaddrs.h>
 #include <math.h>
-#include <net/if.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,27 +37,6 @@ static quat multiply(quat a, quat b)
                   a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
                   a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
                   a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
-}
-
-int qn_wired_address(char *out, int capacity)
-{
-    struct ifaddrs *interfaces;
-    if (getifaddrs(&interfaces) != 0)
-        return 0;
-    int best = 0;
-    for (struct ifaddrs *i = interfaces; i; i = i->ifa_next) {
-        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !(i->ifa_flags & IFF_UP))
-            continue;
-        const char *name = i->ifa_name;
-        int rank = !strncmp(name, "usb", 3) || !strncmp(name, "rndis", 5) ? 2
-                   : !strncmp(name, "eth", 3) || !strncmp(name, "en", 2)  ? 1
-                                                                          : 0;
-        if (rank > best &&
-            inet_ntop(AF_INET, &((struct sockaddr_in *)i->ifa_addr)->sin_addr, out, capacity))
-            best = rank;
-    }
-    freeifaddrs(interfaces);
-    return best != 0;
 }
 
 void qn_close(void)

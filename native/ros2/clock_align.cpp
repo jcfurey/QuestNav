@@ -43,6 +43,14 @@ bool fresh(int64_t raw)
     return ref_raw > 0 && raw >= ref_raw && raw - ref_raw < max_age;
 }
 
+bool timestamp(const json &value)
+{
+    // get<int64_t>() alone also accepts floats and wraps oversized unsigned values.
+    return value.is_number_unsigned() ?
+        value.get<uint64_t>() > 0 && value.get<uint64_t>() <= INT64_MAX :
+        value.is_number_integer() && value.get<int64_t>() > 0;
+}
+
 void invalidate()
 {
     ref_raw = ref_robot = last_raw = last_stamp = 0;
@@ -94,35 +102,51 @@ void qn_clock_tick()
     }
     const int64_t t2 = probe.received;
     try {
-        auto q = json::parse(probe.text);
-        auto source = q.at("owner").get<std::string>();
-        auto t1 = q.at("t1").get<int64_t>();
-        if (source.size() != 32 || (source == owner && t1 <= last_query))
+        // Parse the entire probe before changing the owner, replay check, fit or trace.
+        const auto q = json::parse(probe.text);
+        const auto &source = q.at("owner").get_ref<const std::string &>();
+        const auto &target = q.at("session").get_ref<const std::string &>();
+        const bool record = q.value("record_samples", false);
+        const auto &model = q.at("model");
+        if (source.size() != 32 || !timestamp(q.at("t1")))
             return;
+        const auto t1 = q.at("t1").get<int64_t>();
+        if (source == owner && t1 <= last_query)
+            return;
+        int64_t raw = 0, robot = 0;
+        double rate = 0;
+        if (!model.is_null()) {
+            if (target.empty() || !timestamp(model.at("raw")) || !timestamp(model.at("robot")) ||
+                !model.at("skew").is_number())
+                return;
+            raw = model.at("raw").get<int64_t>();
+            robot = model.at("robot").get<int64_t>();
+            rate = model.at("skew").get<double>();
+            if (robot <= max_age || robot >= INT32_MAX * second - max_age ||
+                !std::isfinite(rate) || std::abs(rate) > 0.001)
+                return;
+        }
+        json reply = {{"owner", source}, {"session", session}, {"t1", t1}, {"t2", t2},
+                      {"headset_wall_ns", probe.wall}};
+        // A host may still know only our previous session. Let it rediscover
+        // us without letting delayed traffic disturb this session's samples.
+        if (!target.empty() && target != session) {
+            reply["applied"] = false;
+            reply["sample_raw_ns"] = reply["sample_stamp_ns"] = 0;
+            reply["t3"] = now_ns();
+            qn_clock_send(reply.dump().c_str());
+            return;
+        }
         if (source != owner || !fresh(t2))
             invalidate();
-        owner = source;
-        last_query = t1;
-        const auto &model = q.at("model");
-        if (model.is_null() || q.at("session") != session) {
-            invalidate();
+        if (raw > 0 && raw <= t2 && t2 - raw < max_age) {
+            ref_raw = raw;
+            ref_robot = robot;
+            skew = rate;
         } else {
-            auto raw = model.at("raw").get<int64_t>();
-            auto robot = model.at("robot").get<int64_t>();
-            auto rate = model.at("skew").get<double>();
-            if (raw > 0 && raw <= t2 && t2 - raw < max_age &&
-                robot > max_age && robot < INT32_MAX * second - max_age &&
-                std::isfinite(rate) && std::abs(rate) <= 0.001) {
-                ref_raw = raw;
-                ref_robot = robot;
-                skew = rate;
-            } else {
-                invalidate();
-            }
+            invalidate();
         }
-        json reply = {{"owner", owner}, {"session", session}, {"t1", t1}, {"t2", t2},
-                      {"headset_wall_ns", probe.wall}};
-        if (record_samples) {
+        if (source == owner && record_samples) {
             // Delta pairs keep the optional trace small. The first pair is absolute.
             auto trace = json::array();
             SamplePair previous{};
@@ -133,8 +157,10 @@ void qn_clock_tick()
             reply["samples_ns"] = std::move(trace);
             reply["samples_dropped"] = dropped;
         }
+        owner = source;
+        last_query = t1;
         sample_count = dropped = 0;
-        record_samples = q.value("record_samples", false);
+        record_samples = record;
         // The Unity thread may have been paused since the reader recorded t2.
         const int64_t t3 = now_ns();
         const bool applied = fresh(t3);

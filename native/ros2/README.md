@@ -94,9 +94,11 @@ Optionally set `reportTrackingState` to true and launch the host with
 `std_msgs/msg/String` JSON report on `<topic>/tracking_state` (or `/s` as
 the suffix for base names over 235 characters). The `headset`, `left`
 and `right` fields indicate `tracked`, `lost`, `unknown` or `disabled`.
-`clock_ready` indicates whether alignment allows pose output. This
-report describes the source. The host independently measures message
-freshness. A paused app may stop sending both reports and poses.
+`clock_ready` indicates whether alignment allows pose output. A pose with
+nonfinite coordinates or an invalid quaternion counts as lost even when
+OpenXR still flags it as tracked. A write failure leaves the source state
+unchanged. The host independently measures message freshness. A paused
+app may stop sending both reports and poses.
 
 ### Handheld controllers
 
@@ -155,7 +157,14 @@ ros2 run questnav_odom measure_rate --controller right --seconds 10 --target 115
 ### Middleware and transport
 
 Restart the app after changing the file. A blank `interfaceAddress` selects
-the wired address automatically. `middleware` takes precedence over the old
+the wired address automatically. To pin a link, enter its dotted-decimal
+IPv4 address. The app waits while that address is unavailable. A change
+of interface index triggers a reconnect even if USB gets its old address
+back. Opening and closing run on workers. Pause stops frame delivery
+immediately, and resume waits for the previous publisher to close before
+opening a new one.
+
+`middleware` takes precedence over the old
 `ddsVendor` field, which remains supported. The default is Cyclone DDS over UDP.
 Give each headset a distinct topic and child frame. Set `RMW_IMPLEMENTATION`
 and `ROS_DOMAIN_ID` before starting each robot process and restart the ROS
@@ -253,6 +262,9 @@ and applies the affine model to each sample
 locally. Enabled mode withholds poses until a valid model arrives and again
 at five seconds from the newest measurement used in the fit. The writer
 checks expiry when Unity processes the probe and when it stamps a pose.
+Malformed probes leave the current fit and pending sample trace intact.
+A probe for a previous session gets the current session ID so the host
+can restart alignment. A valid null model withdraws the fit.
 Leave this option disabled when using an older host package.
 
 ## Timestamps, frames and covariance
@@ -361,7 +373,10 @@ or `--headset-output pose` to change the default odometry-only test and
 to require every expected frame, including all 351 center-eye measurements.
 The test matches the two headset outputs by frame and timestamp, checks
 their pose fields, and verifies that disabled publishers are absent.
-CTest also injects individual transport failures and tests clock expiry.
+CTest also injects simultaneous writer failures, replays wired interface
+changes, and tests clock expiry, malformed probes and session recovery.
+The native CI job runs CTest and a strict Cyclone DDS loopback test, then
+compares the exported `qn_` symbols in the Android and Linux plugins.
 
 The `questnav_odom` package also has clock, graph and router restart tests. Set
 `QUESTNAV_TEST_CLOCK_LIBRARY=/tmp/questnav-host/libquestnav_ros2.so`
@@ -383,6 +398,29 @@ and tracking segment resets. It also checks the two grip topics
 for matching headers, independent dropouts, invalid samples and recovery.
 The two grip topics and `/questnav_test/headset/pose` stay fixed when
 overriding `--topic` for odometry.
+
+### Headset recovery checks
+
+Enable both headset outputs, controller tracking, tracking reports and clock
+alignment. Record headers and the tracking report on the host.
+
+1. Disconnect and reconnect USB NCM using the same subnet. Repeat with
+   `interfaceAddress` pinned. With the pinned address absent, the app
+   should wait for it even when another wired interface is available.
+2. Pause and resume during a connection attempt, then repeat while streaming.
+   For Zenoh, also restart the router. Check that each recovery produces
+   one active publisher per enabled topic.
+3. Confirm that poses resume only after clock alignment. The first odometry
+   message should have a new parent frame and unknown twist. For each sample,
+   the headset and visible grips should share the odometry header. Check
+   the active display rate and the received pose rate separately.
+
+### Previous test runs
+
+On 18 December 2026 the reconnect and clock changes passed the same 84
+strict Lyrical loopback cases listed below, plus 32 clock and restart
+cases with the host package. The Unity editor passed 224 tests. Hardware
+recovery checks remain pending for this revision.
 
 On 15 December 2026 the selectable-output build passed 84 strict local
 interop runs on Lyrical. All seven transport combinations ran with both

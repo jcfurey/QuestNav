@@ -8,6 +8,9 @@ ci:
   - '.csharpierrc.json'
 proto: &proto
   - 'protos/**'
+ros2:
+  - 'native/ros2/**'
+  - 'unity/Assets/Plugins/questnav_ros2/**'
 java:
   - *proto
   - 'questnav-lib/src/**'

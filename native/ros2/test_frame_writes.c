@@ -8,7 +8,7 @@
 #define CHECK(test) do { if (!(test)) { fprintf(stderr, "line %d: %s\n", __LINE__, #test); return 1; } } while (0)
 
 enum { ODOM = QN_POSE_COUNT };
-static int failed = -1, attempts[QN_POSE_COUNT + 1];
+static int failed, attempts[QN_POSE_COUNT + 1];
 static nav_msgs_msg_dds__Odometry_ odom;
 static geometry_msgs_msg_dds__PoseStamped_ poses[QN_POSE_COUNT];
 
@@ -20,13 +20,13 @@ int fast_write(const nav_msgs_msg_dds__Odometry_ *msg)
 {
     ++attempts[ODOM];
     odom = *msg;
-    return failed == ODOM ? -1 : 0;
+    return failed & (1 << ODOM) ? -1 : 0;
 }
 int fast_write_pose(int index, const geometry_msgs_msg_dds__PoseStamped_ *msg)
 {
     ++attempts[index];
     poses[index] = *msg;
-    return index == failed ? -1 : 0;
+    return failed & (1 << index) ? -1 : 0;
 }
 
 static int start(int odometry, const char *pose)
@@ -47,12 +47,12 @@ int main(void)
     int mask;
     for (int i = 0; i < 4; ++i) {
         // Fail odometry on the first frame, then the pose, then each grip.
-        failed = ODOM - i;
+        failed = 1 << (ODOM - i);
         eye.seconds += .01;
         eye.x += .01;
         int result = qn_write_frame(&eye, &eye, &eye, &mask);
         CHECK(result == (i < 2 ? QN_PARTIAL_HEADSET : 0));
-        CHECK(mask == (3 & ~(1 << failed)));
+        CHECK(mask == (3 & ~failed));
         for (int j = 0; j <= ODOM; ++j)
             CHECK(attempts[j] == i + 1);
         CHECK(poses[QN_HEADSET].header.stamp.sec == odom.header.stamp.sec);
@@ -71,6 +71,33 @@ int main(void)
     CHECK(qn_write(&eye) == 0);
     CHECK(attempts[ODOM] == 4 && attempts[QN_HEADSET] == 5);
     CHECK(attempts[QN_LEFT] == 4 && attempts[QN_RIGHT] == 4);
+    qn_close();
+
+    CHECK(start(1, "/eye") == 0);
+    CHECK(qn_controllers_open("/left", "/right", 1) == 0);
+    CHECK(qn_segment("recovered", "child") == 0);
+    // Both headset writers fail, but a grip can already expose the new segment.
+    failed = (1 << ODOM) | (1 << QN_HEADSET) | (1 << QN_LEFT);
+    CHECK(qn_write_frame(&eye, &eye, &eye, &mask) < 0 && mask == 2);
+    CHECK(!strcmp(poses[QN_RIGHT].header.frame_id, "recovered"));
+    CHECK(poses[QN_RIGHT].header.stamp.nanosec == odom.header.stamp.nanosec);
+    CHECK(odom.twist.covariance[0] == 1e6);
+    failed = 0;
+    pose_sample stale = eye;
+    eye.seconds += .01;
+    eye.x += .01;
+    CHECK(qn_write_frame(&eye, &eye, &stale, &mask) == 0 && mask == 1);
+    CHECK(fabs(odom.twist.twist.linear.x - 1.) < 1e-10);
+    eye.seconds += .01;
+    pose_sample invalid = eye;
+    invalid.q.w = NAN;
+    CHECK(qn_write_frame(&eye, &invalid, &eye, &mask) == 0 && mask == 2);
+    CHECK(attempts[QN_LEFT] == 6 && attempts[QN_RIGHT] == 6);
+    CHECK(qn_write_frame(&invalid, &eye, &eye, &mask) < 0 && !mask);
+    CHECK(attempts[QN_LEFT] == 6 && attempts[QN_RIGHT] == 6);
+    eye.seconds += .01;
+    CHECK(qn_write_frame(&eye, &eye, &eye, &mask) == 0 && mask == 3);
+    CHECK(odom.twist.covariance[0] == 1e6);
     qn_close();
     return 0;
 }
